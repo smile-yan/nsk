@@ -7,6 +7,7 @@ cargo test --workspace                                   # 常规（约 260 项�
 cargo test -p nsk-runtime --test stress -- --ignored     # 压力（§16.5）
 NSK_STRESS_ITERS=1000 cargo test -p nsk-runtime --test stress -- --ignored
 cargo test -p nsk-provider-linux --test isolation_linux  # Linux 隔离验收（§20.2）
+cargo test -p nsk-provider-linux --test seccomp_linux    # Linux seccomp 运行时验证（§10.8）
 cargo test -p nsk-provider-macos --test isolation_macos  # macOS Seatbelt 验收
 cargo test -p nsk-provider-windows --test job_windows    # Windows Job Object 验收
 cargo clippy --workspace --all-targets -- -D warnings    # lint
@@ -37,5 +38,15 @@ cargo fmt --all --check                                  # 格式
 - **跨目标编译检查**：Windows 路径在 macOS/Linux 开发机上以
   `cargo check --target x86_64-pc-windows-gnu --workspace --all-targets`
   验证编译与 lint；运行时验收由 windows CI 执行。
-- CI（`.github/workflows/ci.yml`）：Linux 全量（含 bwrap）+ macOS 全量
-  （含 Seatbelt 验收）+ Windows provider 测试 + fmt + clippy。
+- CI（`.github/workflows/ci.yml`）：Linux 全量（含 bwrap 与 seccomp §10.8
+  运行时验证）+ macOS 全量（含 Seatbelt 验收）+ Windows provider 测试 +
+  fmt + clippy。
+- **macOS 开发机上的 Linux 运行时验证**：用 Docker 跑 aarch64 Linux
+  （bwrap 需要创建命名空间与挂载 procfs，Docker 默认 seccomp/masked
+  /proc 会拦截，需 `--privileged`）：
+  ```sh
+  docker run --rm --privileged -v "$PWD":/src -w /src \
+    -e CARGO_TARGET_DIR=/tmp/nsk-target rust:latest bash -c \
+    "apt-get update -qq && apt-get install -y -qq bubblewrap && \
+     cargo test -p nsk-provider-linux --test isolation_linux --test seccomp_linux -- --test-threads=1"
+  ```

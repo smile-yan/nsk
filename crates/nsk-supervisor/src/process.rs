@@ -33,7 +33,7 @@ pub struct ProcessSpec {
     /// rlimits applied pre-exec (Unix; skipped elsewhere with a warning).
     pub rlimits: Vec<RlimitSpec>,
     /// Files opened pre-exec and duplicated onto fixed fds (launcher aux
-    /// fds such as bwrap's `--seccomp-fd`).
+    /// fds such as bwrap's `--seccomp`).
     pub pre_open_files: Vec<(PathBuf, i32)>,
     /// Extra `CreateProcess` flags (Windows only; e.g. `CREATE_SUSPENDED`
     /// so a provider can assign the child to a Job Object before resume).

@@ -11,7 +11,7 @@
 | 网络 | netns 无接口（Disabled） |
 | 资源 | cgroups v2：memory.max / memory.swap.max / cpu.max / pids.max |
 | 终止 | cgroup.kill（≥5.14）→ 组 SIGKILL 兜底 |
-| seccomp | 可选 allowlist BPF（`--seccomp-fd` 经 pre-exec dup 注入），默认关闭 |
+| seccomp | 可选 allowlist BPF（`--seccomp` 经 pre-exec dup 注入），默认关闭 |
 | 启动 | bubblewrap 参数完全由内核从结构化策略生成（§10.4 禁止透传用户参数） |
 
 ## 能力探测（§10.3）
@@ -49,4 +49,6 @@ Monitor → Collect（cgroup 指标合并）→ Cleanup（cgroup destroy 幂等�
 
 - cgroup 委托是硬前提：无委托时 `require_cgroup` 拒绝，未要求时降级 rlimit 并记录诊断；
 - 磁盘配额咨询性（§7.4）；
-- seccomp 允许列表需在目标环境验证（默认关闭，见 docs/security-model.md）。
+- seccomp 允许列表默认关闭（见 docs/security-model.md）；已完成 aarch64
+  运行时验证（Docker）并接入 Linux CI（x86_64）持续验证，其余环境启用前
+  需按 §10.8 自行验证。

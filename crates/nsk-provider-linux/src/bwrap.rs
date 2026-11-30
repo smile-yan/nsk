@@ -102,7 +102,10 @@ pub fn build_bwrap_args(plan: &MountPlan, options: &BwrapOptions) -> Vec<String>
     args.push(options.chdir.display().to_string());
 
     if let Some(fd) = options.seccomp_fd {
-        args.push("--seccomp-fd".into());
+        // Upstream bubblewrap takes the filter fd via `--seccomp FD`
+        // (`--seccomp-fd` does not exist; `--add-seccomp-fd` is the
+        // repeatable variant since 0.10).
+        args.push("--seccomp".into());
         args.push(fd.to_string());
     }
 
@@ -217,7 +220,7 @@ mod tests {
         assert!(s.contains("--clearenv"));
         assert!(s.contains("--setenv PATH /usr/bin"));
         assert!(s.contains("--chdir /workspace"));
-        assert!(s.contains("--seccomp-fd 9"));
+        assert!(s.contains("--seccomp 9"));
         assert!(args.last().expect("argv ends with --") == "--");
     }
 

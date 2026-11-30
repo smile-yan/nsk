@@ -45,6 +45,8 @@ jobs:
         run: cargo test --workspace
       - name: Linux isolation & security acceptance (§20.2)
         run: cargo test -p nsk-provider-linux --test isolation_linux -- --test-threads=1
+      - name: seccomp allowlist runtime validation (§10.8)
+        run: cargo test -p nsk-provider-linux --test seccomp_linux -- --test-threads=1
       - name: Stress (bounded)
         run: cargo test -p nsk-runtime --test stress -- --ignored --test-threads=1
         env:

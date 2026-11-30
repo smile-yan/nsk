@@ -79,7 +79,7 @@ impl Default for LinuxProviderConfig {
 pub struct LinuxResources {
     pub cgroup: Option<CgroupManager>,
     pub owned_files: Vec<PathBuf>,
-    /// seccomp profile passed to bwrap via `--seccomp-fd`.
+    /// seccomp profile passed to bwrap via `--seccomp`.
     pub seccomp_file: Option<PathBuf>,
     pub id: SandboxId,
 }
@@ -427,8 +427,8 @@ impl SandboxProvider for LinuxProvider {
 
         // Hand the seccomp profile to bwrap via a fixed aux fd (§10.8):
         // the supervisor opens the file pre-exec and dups it onto the fd
-        // referenced by the `--seccomp-fd` argument.
-        if prepared.plan.argv.iter().any(|a| a == "--seccomp-fd") {
+        // referenced by the `--seccomp` argument.
+        if prepared.plan.argv.iter().any(|a| a == "--seccomp") {
             if let Some(res) = &prepared.resources {
                 if let Some(seccomp_path) = seccomp_path_of(res.as_ref()) {
                     process_spec = process_spec.pre_open(seccomp_path, SECCOMP_AUX_FD);

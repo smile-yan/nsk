@@ -73,7 +73,7 @@ NSK 的目标是限制**执行不受信任程序**的影响范围。防御对象
 ## 已知边界（诚实声明）
 
 1. **Mock Provider 没有任何隔离**——仅用于测试/开发，策略引擎默认拒绝它执行任何要求隔离的策略；CLI 中必须显式 `--provider mock --no-isolation` 并打印警告。
-2. **Linux seccomp 允许列表为实验性**（§10.8），默认关闭；默认动作 EPERM，遗漏只影响兼容性不影响安全性（安全面由允许列表决定）。需在目标环境验证后才可启用。
+2. **Linux seccomp 允许列表为实验性**（§10.8），默认关闭；默认动作 EPERM，遗漏只影响兼容性不影响安全性（安全面由允许列表决定）。验证状态：aarch64 运行时验证通过（2026-11-30，Docker + `seccomp_linux` 测试），x86_64 由 Linux CI 持续验证；其余环境需按 §10.8 验证后才可启用。
 3. **磁盘限额为咨询性**（扫描），无硬配额（cgroups 无目录配额机制）；诊断 `NSK4000` 明示。
 4. **cgroup attach 存在竞态窗口**：spawn 后写 `cgroup.procs`，极短窗口内子进程 fork 的行为可能发生在 attach 前；缓解：bwrap 立即 unshare（新 cgroup 由父 cgroup 策略约束）+ fail-closed attach 失败即杀。
 5. **TOCTOU**：路径校验与实际挂载之间存在理论窗口；Linux Provider 通过 mount namespace 内的挂载语义缓解（sandbox 内部视角的 root 由 bwrap 构建）。

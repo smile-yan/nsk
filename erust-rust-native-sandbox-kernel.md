@@ -48,7 +48,7 @@
 > 2. **`ProcessSpec::working_directory` 语义明确化**：空路径 = workspace root（runtime 解析）。
 > 3. **Workspace 所有权规则强化**：用户提供的 workspace 目录**永不**被内核删除（即使 `cleanup_on_exit`），记录 `NSK7001` 诊断——删除调用者目录不是沙盒的决策。
 > 4. **正常退出路径增加进程组清扫**（§8.4 进程残留）：主进程退出后对进程组残留成员 SIGKILL（守护进程/孤儿清除），已由安全测试验证。
-> 5. **seccomp allowlist 为实验性且默认关闭**（§10.8 谨慎原则）：BPF 生成器已实现并有结构测试，默认动作 EPERM（遗漏只影响兼容性不影响安全面），需在目标环境验证后启用。
+> 5. **seccomp allowlist 为实验性且默认关闭**（§10.8 谨慎原则）：BPF 生成器有结构测试 + 语义解释器测试，默认动作 EPERM（遗漏只影响兼容性不影响安全面）；已完成 aarch64 运行时验证并接入 Linux CI（x86_64）持续验证（`nsk-provider-linux/tests/seccomp_linux.rs`），其余目标环境验证后方可启用。
 > 6. **CLI cancel**：单进程 CLI 中以 `run` 期间 SIGINT→cancel 实现；守护进程式远程 cancel 超出第一阶段。`inspect` 读取 `run --json` 结果文档。
 > 7. **Supervisor 配置翻译集中在 `nsk_provider::traits::supervisor_config`**：wall-time / 输出限额 / terminate_on_limit 由 EffectivePolicy 统一推导，各 Provider 强制语义一致。
 >

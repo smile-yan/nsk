@@ -3,7 +3,7 @@
 //! Phase-1 policy (§10.8): use a **validated allowlist profile**, not a
 //! from-scratch universal filter; never accept user-provided raw seccomp
 //! rules. The profile is generated as classic BPF and applied by bubblewrap
-//! via `--seccomp-fd` (the fd is opened pre-exec by the supervisor).
+//! via `--seccomp` (the fd is opened pre-exec by the supervisor).
 //!
 //! Default action is `ERRNO(EPERM)` ("compatible" mode): a syscall missing
 //! from the allowlist fails harmlessly instead of killing the program.
@@ -67,7 +67,7 @@ impl SeccompDefaultAction {
 /// Auxiliary fd number used to hand the BPF program to bubblewrap.
 ///
 /// The supervisor opens the profile file pre-exec and dups it onto this fd;
-/// bwrap is launched with `--seccomp-fd 47`.
+/// bwrap is launched with `--seccomp 47`.
 pub const SECCOMP_AUX_FD: i32 = 47;
 
 /// BPF instruction encodings (classic BPF, seccomp_data layout).
@@ -133,11 +133,12 @@ impl SeccompProfile {
             jf: 0,
             k: 4,
         });
-        // [1] jeq arch, jt=0 (next: ld nr), jf=2 (skip to default ret)
+        // [1] jeq arch: match → jt=1 (skip the default-ret at [2], continue
+        // at [3] ld nr); mismatch → jf=0 (fall into the default ret).
         prog.push(BpfInsn {
             code: BPF_JEQ_K,
-            jt: 0,
-            jf: 2,
+            jt: 1,
+            jf: 0,
             k: arch,
         });
         // [2] ret default (wrong arch)
@@ -186,7 +187,7 @@ impl SeccompProfile {
         out
     }
 
-    /// Write the program to a file suitable for `--seccomp-fd`.
+    /// Write the program to a file suitable for `--seccomp`.
     pub fn write_to(&self, path: &std::path::Path) -> std::io::Result<()> {
         let mut f = std::fs::File::create(path)?;
         f.write_all(&self.build_bpf())?;
@@ -197,7 +198,9 @@ impl SeccompProfile {
 
 /// The validated default allowlist (§10.8).
 ///
-/// Numbers are the stable Linux syscall tables for x86_64 and aarch64.
+/// Numbers are the stable Linux syscall tables for x86_64 and aarch64,
+/// cross-checked against `asm/unistd_64.h` and `asm-generic/unistd.h`
+/// (aarch64) and validated at runtime by `tests/seccomp_linux.rs`.
 /// Excluded on purpose: socket family (net namespace already removes
 /// interfaces), ptrace, mount/umount, chroot, kexec, bpf, perf, keyring,
 /// module loading, setuid/setgid/setgroups (the sandbox never gains
@@ -212,6 +215,7 @@ pub fn default_allowlist(arch: SeccompArch) -> Vec<i32> {
             16, // ioctl
             7, 8, // poll, lseek
             32, 33, 292, // dup, dup2, dup3
+            221, // fadvise64 (coreutils; hint only, but must not EPERM)
             // Memory
             9, 10, 11, 12, // mmap, mprotect, munmap, brk
             25, 26, 28, // mremap, msync, madvise
@@ -227,11 +231,12 @@ pub fn default_allowlist(arch: SeccompArch) -> Vec<i32> {
             60, 231, // exit, exit_group
             61, 62, 234, // wait4, kill, tgkill
             63,  // uname
+            157, // prctl (glibc startup)
             202, // futex
+            204, // sched_getaffinity (get only — 203 is sched_setaffinity)
             218, // set_tid_address
             273, 274, // set_robust_list, get_robust_list
             131, // sigaltstack
-            203, // sched_getaffinity (get only)
             // Filesystem
             2, 257, 437, // open, openat, openat2
             4, 5, 6, 262, 332, // stat, fstat, lstat, newfstatat, statx
@@ -244,32 +249,36 @@ pub fn default_allowlist(arch: SeccompArch) -> Vec<i32> {
             264, 263, 258, // renameat, unlinkat, mkdirat
             316, // renameat2
             85,  // creat
-            88, 89, 267, // symlink, readlink, readlinkat
+            88, 89, 266, 267, // symlink, readlink, symlinkat, readlinkat
             90, 91, 268, // chmod, fchmod, fchmodat
-            92, 93, 94, // chown, fchown, lchown (self-files only in practice)
-            95, // umask
+            92, 93, 94, 260, // chown, fchown, lchown, fchownat (self-files in practice)
+            95,  // umask
             22, 293, // pipe, pipe2
             217, // getdents64
+            137, // statfs
             // epoll / poll
-            213, 232, 233, 281, // epoll_create, epoll_wait, epoll_ctl, epoll_pwait
+            213, 291, 232, 233,
+            281, // epoll_create, epoll_create1, epoll_wait, epoll_ctl, epoll_pwait
             270, 271, // pselect6, ppoll
             441, // epoll_pwait2
             // Time & misc
             96, 98, 99, // gettimeofday, getrusage, sysinfo
+            228, 229, // clock_gettime, clock_getres
             97, 302, // getrlimit, prlimit64
             318, 319, // getrandom, memfd_create
             334, // rseq
             435, 436, // clone3, close_range
         ],
         SeccompArch::Aarch64 => vec![
-            // I/O
-            63, 64, 3, // read, write, close
+            // I/O (asm-generic numbering)
+            63, 64, 57, // read, write, close
             65, 66, // readv, writev
             67, 68, // pread64, pwrite64
             29, // ioctl
             62, // lseek
-            23, 24, // dup, dup3
-            25, // fcntl
+            23, 24,  // dup, dup3
+            25,  // fcntl
+            223, // fadvise64
             // Memory
             222, 215, 226, 214, // mmap, munmap, mprotect, brk
             216, 227, 233, // mremap, msync, madvise
@@ -279,11 +288,13 @@ pub fn default_allowlist(arch: SeccompArch) -> Vec<i32> {
             124, // sched_yield
             172, 173, 178, // getpid, getppid, gettid
             174, 176, 175, 177, // getuid, getgid, geteuid, getegid
-            165, 166, // getresuid, getresgid
+            148, 150, // getresuid, getresgid
+            154, // setpgid
             220, 221, // clone, execve
             93, 94, // exit, exit_group
             260, 129, 131, // wait4, kill, tgkill
             160, // uname
+            167, // prctl (glibc startup)
             98,  // futex
             96,  // set_tid_address
             99, 100, // set_robust_list, get_robust_list
@@ -292,23 +303,28 @@ pub fn default_allowlist(arch: SeccompArch) -> Vec<i32> {
             113, 114, // clock_gettime, clock_getres
             // Filesystem
             56, 437, // openat, openat2
-            80, 291, // newfstatat(fstat), statx
+            79, 80, 291, // fstatat64 (newfstatat), fstat, statx
             48, 439, // faccessat, faccessat2
             82, 83, // fsync, fdatasync
             45, 46, // truncate, ftruncate
-            17, 50, 51, // getcwd, chdir, fchdir
+            17, 49, 50, // getcwd, chdir, fchdir
             38, 35, 34,  // renameat, unlinkat, mkdirat
             276, // renameat2
-            78,  // readlinkat
-            53, 54, // fchmodat, fchownat
-            59, // pipe2
-            61, // getdents64
+            36, 78, // symlinkat, readlinkat
+            52, 53, // fchmod, fchmodat
+            55, 54,  // fchown, fchownat
+            59,  // pipe2
+            61,  // getdents64
+            32,  // flock
+            43,  // statfs
+            166, // umask
             // epoll / poll
             20, 21, 22, // epoll_create1, epoll_ctl, epoll_pwait
             72, 73,  // pselect6, ppoll
             441, // epoll_pwait2
             // Time & misc
-            169, // gettimeofday
+            169, 165, // gettimeofday, getrusage
+            179, // sysinfo
             163, 261, // getrlimit, prlimit64
             278, 279, // getrandom, memfd_create
             293, // rseq
@@ -347,6 +363,80 @@ pub fn describe(profile: &SeccompProfile) -> String {
 mod tests {
     use super::*;
 
+    /// Minimal classic-BPF interpreter over `seccomp_data{nr, arch}` —
+    /// executes the generated program the way the kernel would, so a
+    /// jump-direction bug cannot hide behind structural assertions.
+    fn run_bpf(prog: &[u8], nr: u32, arch: u32) -> u32 {
+        let insn = |i: usize| -> (u16, u8, u8, u32) {
+            let b = &prog[i * 8..i * 8 + 8];
+            (
+                u16::from_le_bytes([b[0], b[1]]),
+                b[2],
+                b[3],
+                u32::from_le_bytes([b[4], b[5], b[6], b[7]]),
+            )
+        };
+        let mut a: u32 = 0;
+        let mut pc: usize = 0;
+        loop {
+            let (code, jt, jf, k) = insn(pc);
+            match code {
+                BPF_LD_ABS_W => {
+                    a = match k {
+                        0 => nr,
+                        4 => arch,
+                        other => panic!("unexpected load offset {other}"),
+                    };
+                    pc += 1;
+                }
+                BPF_JEQ_K => {
+                    let jump = if a == k { jt } else { jf };
+                    pc += 1 + jump as usize;
+                }
+                BPF_RET_K => return k,
+                other => panic!("unexpected opcode {other:#x}"),
+            }
+        }
+    }
+
+    /// §10.8 semantics: allowlisted syscalls pass, everything else hits the
+    /// default action, and a foreign architecture never reaches the list.
+    #[test]
+    fn bpf_semantics_allow_and_deny() {
+        // (arch, an allowlisted nr, a denied nr): write vs socket.
+        for (arch, allowed_nr, denied_nr) in [
+            (SeccompArch::X86_64, 1u32, 41u32),
+            (SeccompArch::Aarch64, 64u32, 198u32),
+        ] {
+            for action in [
+                SeccompDefaultAction::ErrnoPerm,
+                SeccompDefaultAction::KillThread,
+            ] {
+                let p = SeccompProfile::validated_default(arch, action);
+                let prog = p.build_bpf();
+                assert_eq!(
+                    run_bpf(&prog, allowed_nr, arch.audit_arch()),
+                    SECCOMP_RET_ALLOW,
+                    "allowlisted syscall must be allowed ({arch:?})"
+                );
+                assert_eq!(
+                    run_bpf(&prog, denied_nr, arch.audit_arch()),
+                    action.ret_value(),
+                    "off-list syscall must hit the default action ({arch:?})"
+                );
+                let foreign = match arch {
+                    SeccompArch::X86_64 => SeccompArch::Aarch64,
+                    SeccompArch::Aarch64 => SeccompArch::X86_64,
+                };
+                assert_eq!(
+                    run_bpf(&prog, allowed_nr, foreign.audit_arch()),
+                    action.ret_value(),
+                    "arch mismatch must hit the default action ({arch:?})"
+                );
+            }
+        }
+    }
+
     #[test]
     fn bpf_structure_is_valid() {
         let profile =
@@ -365,11 +455,12 @@ mod tests {
             4
         );
 
-        // Second: JEQ AUDIT_ARCH_X86_64, jt=0, jf=2.
+        // Second: JEQ AUDIT_ARCH_X86_64, jt=1 (match → ld nr at [3]),
+        // jf=0 (mismatch → default ret at [2]).
         let second: [u8; 8] = bpf[8..16].try_into().unwrap();
         assert_eq!(u16::from_le_bytes([second[0], second[1]]), BPF_JEQ_K);
-        assert_eq!(second[2], 0);
-        assert_eq!(second[3], 2);
+        assert_eq!(second[2], 1);
+        assert_eq!(second[3], 0);
         assert_eq!(
             u32::from_le_bytes([second[4], second[5], second[6], second[7]]),
             0xC000_003E
@@ -406,6 +497,9 @@ mod tests {
                 assert!(!s.contains(&40), "mount(aarch64) must be excluded");
                 assert!(!s.contains(&280), "bpf(aarch64) must be excluded");
                 assert!(!s.contains(&106), "setuid(aarch64) must be excluded");
+                assert!(!s.contains(&51), "chroot(aarch64) must be excluded");
+                assert!(!s.contains(&198), "socket(aarch64) must be excluded");
+                assert!(!s.contains(&3), "io_cancel(aarch64) must be excluded");
             }
         }
     }

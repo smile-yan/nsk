@@ -137,9 +137,15 @@ pub async fn probe_with_config(config: &LinuxProviderConfig) -> PlatformCapabili
                 _ => None,
             };
             // Real functional test: unprivileged sandbox executing /bin/true.
+            // Must mirror the flags real executions use (`--unshare-all`,
+            // including the user namespace): on hosts with a non-setuid
+            // bwrap (Debian ≥ bookworm default) mount namespaces are only
+            // creatable through the userns path, so probing without it
+            // reports a false negative.
             let functional = run_probe(
                 &path.display().to_string(),
                 &[
+                    "--unshare-all",
                     "--ro-bind",
                     "/",
                     "/",
