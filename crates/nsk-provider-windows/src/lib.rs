@@ -454,7 +454,14 @@ mod tests {
         let caps = provider().probe().await.unwrap();
         assert_eq!(caps.platform, nsk_core::capability::Platform::Windows);
         if cfg!(windows) {
-            assert_eq!(caps.resources.job_objects, CapabilityStatus::Available);
+            // On failure, dump the probe diagnostics — they carry the exact
+            // Win32 error of whichever functional verification failed.
+            assert_eq!(
+                caps.resources.job_objects,
+                CapabilityStatus::Available,
+                "diagnostics: {:#?}",
+                caps.diagnostics
+            );
             assert_eq!(
                 caps.isolation.filesystem_isolation,
                 CapabilityStatus::Unsupported
@@ -465,7 +472,9 @@ mod tests {
             );
             assert_eq!(
                 caps.security.privilege_dropping,
-                CapabilityStatus::Available
+                CapabilityStatus::Available,
+                "diagnostics: {:#?}",
+                caps.diagnostics
             );
         } else {
             assert_eq!(caps.resources.job_objects, CapabilityStatus::Unsupported);
