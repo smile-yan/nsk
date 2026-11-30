@@ -161,6 +161,17 @@ async fn filesystem_boundary_denies_outside_and_allows_granted() {
     // inside the container.
     grant_access(&granted, &profile).expect("grant container SID on granted dir");
 
+    // Diagnostic: dump the resulting ACL + integrity label so CI failures
+    // show whether the grant actually landed on disk.
+    if let Ok(out) = std::process::Command::new("icacls").arg(&granted).output() {
+        eprintln!(
+            "icacls {}:\n{}{}",
+            granted.display(),
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
     // One batch script performs both writes. A batch file (not
     // `cmd /C <inline>`) because cmd does not follow MSVCRT quote rules —
     // quotes nested through the command-line quoting layer reach cmd as
