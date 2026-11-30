@@ -1,17 +1,14 @@
 //! Restricted Token machinery (§11.4) — Windows implementation.
 //!
-//! This module proves and exercises the token machinery: duplicating the
-//! caller's primary token and deriving a restricted token with
-//! `DISABLE_MAX_PRIVILEGE` (every privilege removed except
-//! `SeChangeNotifyPrivilege`, per the Win32 contract). This is the
-//! foundation for reduced-privilege process creation.
+//! This module owns the token side of reduced-privilege process creation:
+//! duplicating the caller's primary token and deriving a restricted token
+//! with `DISABLE_MAX_PRIVILEGE` (every privilege removed except
+//! `SeChangeNotifyPrivilege`, per the Win32 contract).
 //!
-//! MVP boundary (honest reporting, §2.6): creating a process *with* the
-//! restricted token (`CreateProcessAsUserW` + custom pipe plumbing) is not
-//! wired into the supervisor-driven spawn path in the PoC; the capability
-//! report therefore records `privilege_dropping: NotConfigured` with a
-//! diagnostic rather than claiming a privilege reduction that does not
-//! happen. Spawn integration is documented in `docs/windows-provider.md`.
+//! Process creation *with* the token lives in [`crate::spawn`]
+//! (`CreateProcessAsUserW` + self-managed pipes + handle-inheritance
+//! allowlist); the probe verifies the combined path functionally before
+//! `privilege_dropping` is reported `Available` (§2.6).
 
 use nsk_core::error::SandboxError;
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
@@ -170,7 +167,7 @@ impl RestrictedToken {
         }
     }
 
-    /// Raw handle (for future `CreateProcessAsUserW` integration).
+    /// Raw handle (used by [`crate::spawn`] for `CreateProcessAsUserW`).
     pub fn raw_handle(&self) -> HANDLE {
         self.handle
     }

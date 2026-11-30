@@ -234,8 +234,7 @@ impl JobObject {
                 usage.cpu_time = Some(std::time::Duration::from_nanos(
                     (TotalUserTime as u64).saturating_add(TotalKernelTime as u64) * 100,
                 ));
-                usage.disk_usage_bytes =
-                    Some(IoInfo.ReadTransferCount as u64 + IoInfo.WriteTransferCount as u64);
+                usage.disk_usage_bytes = Some(IoInfo.ReadTransferCount + IoInfo.WriteTransferCount);
             }
 
             let mut ext: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = zeroed();

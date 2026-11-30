@@ -59,6 +59,51 @@ pub struct ExecOutcome {
     pub output: crate::output::OutputSnapshot,
 }
 
+/// Exit result of a supervised child, however it was spawned.
+#[derive(Debug)]
+pub enum ChildExit {
+    /// The child exited; carries the mapped exit info.
+    Exited(ExitInfo),
+    /// The wait itself failed (supervisor-internal problem).
+    WaitFailed(String),
+}
+
+/// Boxed exit future handed to the monitor loop.
+pub type ChildExitFuture = std::pin::Pin<Box<dyn std::future::Future<Output = ChildExit> + Send>>;
+
+/// A child process created by the caller (provider) instead of [`spawn`]'s
+/// `build_command` path — required when the OS spawn call is not expressible
+/// through std/tokio, e.g. Windows `CreateProcessAsUserW` with a restricted
+/// token and self-managed pipes (§11.4).
+///
+/// The supervisor takes over monitoring exactly as for its own spawns:
+/// deadline, cancel and output-limit escalation, output collectors and the
+/// stdin writer. Dropping the exit future without awaiting it must not leak
+/// the child — implementations provide their own kill-on-drop (the Windows
+/// token spawn terminates the process in `Drop`; the job-object
+/// `KILL_ON_JOB_CLOSE` backstop covers runtime shutdown).
+pub struct PreSpawnedChild {
+    pub pid: u32,
+    /// Resolves when the child exits (or the wait fails).
+    pub exit: ChildExitFuture,
+    /// Parent end of the child's stdin pipe (written by the stdin writer).
+    pub stdin: Option<std::fs::File>,
+    /// Parent end of the child's stdout pipe.
+    pub stdout: std::fs::File,
+    /// Parent end of the child's stderr pipe.
+    pub stderr: std::fs::File,
+}
+
+impl std::fmt::Debug for PreSpawnedChild {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreSpawnedChild")
+            .field("pid", &self.pid)
+            .field("exit", &"<exit future>")
+            .field("stdin", &self.stdin.is_some())
+            .finish()
+    }
+}
+
 /// Platform-specific instant tree-kill (e.g. `TerminateJobObject`).
 ///
 /// The supervisor owns *when* to escalate; the platform mechanism owns
@@ -141,8 +186,6 @@ pub fn spawn(
         .spawn()
         .map_err(|e| SandboxError::Spawn(format!("{}: {e}", spec.display_command())))?;
     let pid = child.id().unwrap_or(0);
-    let started_at = Instant::now();
-    debug!(pid, command = %spec.display_command(), "process spawned");
 
     let stdout = child
         .stdout
@@ -153,6 +196,73 @@ pub fn spawn(
         .take()
         .ok_or_else(|| SandboxError::Internal("stderr pipe missing".into()))?;
     let stdin_handle = child.stdin.take();
+
+    // The monitor owns the child through the exit future; dropping the
+    // future drops the tokio child (`kill_on_drop` is set by build_command).
+    let exit: ChildExitFuture = Box::pin(async move {
+        match child.wait().await {
+            Ok(status) => ChildExit::Exited(exit_info_from(&status)),
+            Err(e) => ChildExit::WaitFailed(e.to_string()),
+        }
+    });
+
+    Ok(start_supervision(
+        pid,
+        exit,
+        stdin_handle,
+        stdout,
+        stderr,
+        spec,
+        config,
+    ))
+}
+
+/// Supervise a child the caller already created (see [`PreSpawnedChild`]).
+///
+/// Infallible: the pipes and the exit future are handed over ready-made, so
+/// there is no OS call left to fail. The provider remains responsible for
+/// containment setup that must precede the child's first instruction (e.g.
+/// job-object assignment for a `CREATE_SUSPENDED` child).
+pub fn spawn_pre_spawned(
+    child: PreSpawnedChild,
+    spec: ProcessSpec,
+    config: SupervisorConfig,
+) -> SupervisedProcess {
+    let PreSpawnedChild {
+        pid,
+        exit,
+        stdin,
+        stdout,
+        stderr,
+    } = child;
+    start_supervision(
+        pid,
+        exit,
+        stdin.map(tokio::fs::File::from_std),
+        tokio::fs::File::from_std(stdout),
+        tokio::fs::File::from_std(stderr),
+        spec,
+        config,
+    )
+}
+
+/// Shared supervision core: output collectors, stdin writer, monitor task.
+fn start_supervision<S, O, E>(
+    pid: u32,
+    exit: ChildExitFuture,
+    stdin_pipe: Option<S>,
+    stdout_pipe: O,
+    stderr_pipe: E,
+    spec: ProcessSpec,
+    config: SupervisorConfig,
+) -> SupervisedProcess
+where
+    S: tokio::io::AsyncWrite + Unpin + Send + 'static,
+    O: tokio::io::AsyncRead + Unpin + Send + 'static,
+    E: tokio::io::AsyncRead + Unpin + Send + 'static,
+{
+    let started_at = Instant::now();
+    debug!(pid, command = %spec.display_command(), "process spawned");
 
     let output = OutputShared::new(
         config.max_stdout,
@@ -166,7 +276,7 @@ pub fn spawn(
 
     // Stdin writer.
     let stdin_stop = cancel.child_token();
-    if let Some(pipe) = stdin_handle {
+    if let Some(pipe) = stdin_pipe {
         spawn_stdin_writer(pipe, &spec.stdin, stdin_stop);
     } else if matches!(spec.stdin, nsk_core::spec::StdinSpec::Bytes(_)) {
         warn!(pid, "stdin bytes requested but pipe unavailable");
@@ -176,7 +286,7 @@ pub fn spawn(
     let stop = cancel.child_token();
     let tap = config.tap.clone();
     tokio::spawn(collect_stream(
-        stdout,
+        stdout_pipe,
         OutputStream::Stdout,
         output.clone(),
         tap.clone(),
@@ -184,16 +294,16 @@ pub fn spawn(
     ));
     let tap2 = config.tap.clone();
     tokio::spawn(collect_stream(
-        stderr,
+        stderr_pipe,
         OutputStream::Stderr,
         output.clone(),
         tap2,
         stop,
     ));
 
-    // Monitor task owns the child.
+    // Monitor task owns the exit future.
     tokio::spawn(monitor_loop(
-        child,
+        exit,
         pid,
         started_at,
         spec,
@@ -204,20 +314,13 @@ pub fn spawn(
         cancel.clone(),
     ));
 
-    Ok(SupervisedProcess::new(
-        pid,
-        started_at,
-        done_rx,
-        output,
-        cancel,
-        terminate_tx,
-    ))
+    SupervisedProcess::new(pid, started_at, done_rx, output, cancel, terminate_tx)
 }
 
 /// The monitor select loop.
 #[allow(clippy::too_many_arguments)]
 async fn monitor_loop(
-    mut child: tokio::process::Child,
+    mut exit_fut: ChildExitFuture,
     pid: u32,
     started_at: Instant,
     spec: ProcessSpec,
@@ -234,21 +337,17 @@ async fn monitor_loop(
 
     loop {
         tokio::select! {
-            status = child.wait() => {
-                match status {
-                    Ok(status) => {
-                        exit = Some(exit_info_from(&status));
-                        if reason == OutcomeReason::Exit {
-                            // Normal exit unless a termination path already set a reason.
-                        }
-                        break;
+            res = &mut exit_fut => {
+                match res {
+                    ChildExit::Exited(info) => {
+                        exit = Some(info);
                     }
-                    Err(e) => {
-                        warn!(pid, error = %e, "child.wait failed");
-                        reason = OutcomeReason::Internal(format!("wait failed: {e}"));
-                        break;
+                    ChildExit::WaitFailed(msg) => {
+                        warn!(pid, error = %msg, "child wait failed");
+                        reason = OutcomeReason::Internal(format!("wait failed: {msg}"));
                     }
                 }
+                break;
             }
 
             _ = async {

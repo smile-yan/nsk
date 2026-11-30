@@ -174,3 +174,82 @@ async fn strict_profile_is_refused_on_windows() {
         nsk_core::error::SandboxError::CapabilityInsufficient { .. }
     ));
 }
+
+/// Count privilege lines in `whoami /priv` output (privilege names start
+/// with "Se"; header lines do not).
+fn privilege_count(whoami_output: &str) -> usize {
+    whoami_output
+        .lines()
+        .filter(|l| l.trim_start().starts_with("Se"))
+        .count()
+}
+
+#[tokio::test]
+async fn restricted_token_strips_privileges() {
+    let Some(rt) = build_runtime().await else {
+        return;
+    };
+    // The default policy requests drop_privileges; with the §11.4 wiring the
+    // child runs under a DISABLE_MAX_PRIVILEGE token where Win32 keeps only
+    // SeChangeNotifyPrivilege.
+    let result = rt
+        .execute(spec(CommandSpec::new("whoami.exe").args(["/priv"])))
+        .await
+        .unwrap();
+    assert_eq!(result.status, SandboxStatus::Success);
+    let out = result.output.stdout.text();
+    assert!(
+        out.contains("SeChangeNotifyPrivilege"),
+        "restricted token must keep SeChangeNotifyPrivilege: {out}"
+    );
+    assert!(
+        !out.contains("SeIncreaseQuotaPrivilege"),
+        "DISABLE_MAX_PRIVILEGE must strip default user privileges: {out}"
+    );
+    assert_eq!(
+        privilege_count(&out),
+        1,
+        "exactly one privilege may remain in the restricted token: {out}"
+    );
+}
+
+#[tokio::test]
+async fn full_token_when_drop_privileges_disabled() {
+    let Some(rt) = build_runtime().await else {
+        return;
+    };
+    // With drop_privileges off the provider uses the plain spawn path and
+    // the child keeps the caller's (full) token.
+    let mut s = spec(CommandSpec::new("whoami.exe").args(["/priv"]));
+    s.policy.security.drop_privileges = false;
+    let result = rt.execute(s).await.unwrap();
+    assert_eq!(result.status, SandboxStatus::Success);
+    let out = result.output.stdout.text();
+    assert!(
+        privilege_count(&out) > 1,
+        "an unrestricted account token holds several privileges: {out}"
+    );
+}
+
+#[tokio::test]
+async fn restricted_spawn_passes_args_and_stdin() {
+    let Some(rt) = build_runtime().await else {
+        return;
+    };
+    // The stdin pipe crosses the CreateProcessAsUserW path: sort.exe reads
+    // stdin to EOF and echoes it (also exercises bare-name PATH resolution
+    // for the executable).
+    let mut s = spec(CommandSpec::new("sort.exe"));
+    s.command.stdin = nsk_core::spec::StdinSpec::Bytes(b"stdin over token pipes\n".to_vec());
+    let result = rt.execute(s).await.unwrap();
+    assert_eq!(result.status, SandboxStatus::Success);
+    assert!(
+        result
+            .output
+            .stdout
+            .text()
+            .contains("stdin over token pipes"),
+        "stdin bytes must reach the restricted child: {:?}",
+        result.output.stdout.text()
+    );
+}

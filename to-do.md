@@ -9,10 +9,17 @@
 来源:[docs/windows-provider.md](docs/windows-provider.md)「后续方向」、
 [docs/development-plan.md](docs/development-plan.md) 已知差异第 5 条。
 
-- [ ] **受限令牌 spawn 接线**:`token.rs` 机制已实现并实测
-      (DuplicateTokenEx → CreateRestrictedToken(DISABLE_MAX_PRIVILEGE)),
-      需完成 `CreateProcessAsUserW` + 自管管道的 spawn 路径;完成后
-      `privilege_dropping` 从 `NotConfigured` 升级为 `Available`。
+- [x] **受限令牌 spawn 接线**:2026-11-30 完成。新增
+      `nsk-provider-windows/src/spawn.rs`(CreateProcessAsUserW + 自管
+      三管道 + `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` 句柄继承白名单)与
+      `cmdline.rs`(MSVCRT 引号/环境块构造,跨平台单测);supervisor 新增
+      `PreSpawnedChild`/`spawn_pre_spawned` 入口(monitor 循环泛化为退出
+      未来,kill-on-drop 语义保持)。策略请求 `drop_privileges`(默认开)
+      即走受限令牌路径,令牌/spawn 失败 fail-closed;探针经真实受限
+      spawn(子进程 exit 0)功能验证后 `privilege_dropping` 报
+      `Available`;Windows CI 端到端断言(`whoami /priv` 仅剩
+      SeChangeNotifyPrivilege、关闭 drop_privileges 保留完整令牌、
+      stdin/参数经管道到达受限子进程)。
 - [ ] **AppContainer profile 创建 + 实际安全验证(§11.5)**:当前仅 PoC
       检测(`appcontainer.rs`:in_appcontainer / caller_elevated)。
       设计书要求隔离边界必须通过真实安全测试后才可声明,验证通过前

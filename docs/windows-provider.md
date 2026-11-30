@@ -1,6 +1,6 @@
-# NSK Windows Provider（§11，Phase 15 交付：Job Objects MVP）
+# NSK Windows Provider（§11，Phase 15 交付：Job Objects MVP + 受限令牌 spawn）
 
-当前状态：**Job Objects MVP（Windows CI 实测）**。Windows 没有
+当前状态：**Job Objects + 受限令牌 spawn（Windows CI 实测）**。Windows 没有
 namespace / cgroups / POSIX rlimits，按 §11 要求独立设计安全边界：
 
 | 能力 | 状态 | 机制 |
@@ -11,7 +11,7 @@ namespace / cgroups / POSIX rlimits，按 §11 要求独立设计安全边界：
 | 文件系统隔离 | ❌ Unsupported | Job Objects 不提供（§11.3）→ 策略请求即拒绝 |
 | 网络隔离 | ❌ Unsupported | Job Objects 不提供（§11.3）→ 策略请求即拒绝 |
 | rlimits | ❌ Unsupported | 无 POSIX rlimit 机制 |
-| privilege_dropping | ⏳ NotConfigured | 令牌机制已实现并实测（DISABLE_MAX_PRIVILEGE 全禁权限），**尚未接入 spawn**，如实报告 |
+| privilege_dropping | ✅ Available | CreateProcessAsUserW + DISABLE_MAX_PRIVILEGE 受限令牌 + 自管管道；探针经真实受限 spawn 功能验证（§11.4） |
 | AppContainer | ❌ Unsupported | 仅 PoC 检测（TokenIsAppContainer/TokenElevation）；§11.5 要求实际安全验证后才可作为边界 |
 | no_new_privileges / seccomp | ❌ Unsupported | 无对应机制 |
 
@@ -21,6 +21,16 @@ namespace / cgroups / POSIX rlimits，按 §11 要求独立设计安全边界：
   `CREATE_SUSPENDED` 创建 → `AssignProcessToJobObject` → toolhelp 快照
   `ResumeThread`。作业分配发生在第一条指令之前，子进程无法抢先生成
   孤孙进程逃出作业。
+- **受限令牌 spawn**（§11.4，`spawn.rs`）：策略请求 `drop_privileges`
+  （默认开）时，子进程经 `CreateProcessAsUserW` 以受限主令牌创建
+  （DuplicateTokenEx → CreateRestrictedToken(DISABLE_MAX_PRIVILEGE)，
+  Win32 仅保留 SeChangeNotifyPrivilege）。三条匿名管道自管
+  stdin/stdout/stderr（父端去除继承位），`STARTUPINFOEXW` +
+  `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` 把句柄继承收敛到恰好三个管道端
+  （不泄漏进程内其他可继承句柄）；`CREATE_SUSPENDED` 沿用作业分配的
+  无逃逸窗口契约。令牌创建或 spawn 失败即中止执行（fail-closed，
+  绝不静默回退到完整权限）。策略关闭 `drop_privileges` 时走原
+  std/tokio spawn 路径。
 - **限制翻译**（`limits.rs`，跨平台单测）：memory →
   `JOB_OBJECT_LIMIT_PROCESS_MEMORY | JOB_OBJECT_LIMIT_JOB_MEMORY`
   （commit-charge 语义，超限是子进程内分配失败）；max_processes →
@@ -37,14 +47,9 @@ namespace / cgroups / POSIX rlimits，按 §11 要求独立设计安全边界：
 
 ## MVP 边界（诚实声明）
 
-1. **受限令牌 spawn 未接线**：`token.rs` 完整实现并验证
-   （DuplicateTokenEx → CreateRestrictedToken(DISABLE_MAX_PRIVILEGE) →
-   实测 0 个 enabled privileges），但 `CreateProcessAsUserW` + 自管管道
-   的 spawn 路径不在 MVP 中 → `privilege_dropping` 报告
-   `NotConfigured`（子进程保留调用方权限），探针诊断明示。
-2. **AppContainer 仅检测**：profile 创建机制需 §11.5 的实际安全验证，
+1. **AppContainer 仅检测**：profile 创建机制需 §11.5 的实际安全验证，
    未通过前能力报告保持 Unsupported。
-3. 文件系统/网络隔离依赖 AppContainer，随之同为后续项。
+2. 文件系统/网络隔离依赖 AppContainer，随之同为后续项。
 
 ## CLI 用法（Windows 主机）
 
@@ -58,13 +63,15 @@ cargo run -p nsk-cli -- run --provider windows --relax-unsupported -- cmd /C ech
 
 ## 验收测试
 
-- 跨平台单测：限制翻译、probe 诚实性（非 Windows 主机报告 Unsupported）。
+- 跨平台单测：限制翻译、命令行引号/环境块构造（`cmdline.rs`）、probe
+  诚实性（非 Windows 主机报告 Unsupported）。
 - `crates/nsk-provider-windows/tests/job_windows.rs`（windows CI 运行）：
   作业内执行、整树终止、内存上限阻断大分配、active process 上限阻断
-  子进程、用量核算、strict profile 拒绝。
+  子进程、用量核算、strict profile 拒绝；受限令牌端到端验证
+  （`whoami /priv` 仅剩 SeChangeNotifyPrivilege、关闭 drop_privileges
+  时保留完整令牌、stdin/参数经自管管道到达受限子进程）。
 
 ## 后续方向
 
-- Restricted-token spawn 接线（CreateProcessAsUserW + 管道）；
 - AppContainer profile 创建 + 安全验证（§11.5）；
 - JobObjectNotificationLimitInformation 事件（完成端口）驱动的限值判定。

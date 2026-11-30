@@ -13,11 +13,14 @@
 //!   (`TerminateJobObject`, `KILL_ON_JOB_CLOSE` backstop). The child is
 //!   created `CREATE_SUSPENDED` and resumed only *after* job assignment —
 //!   no escape window for grandchildren.
-//! * **Restricted Token** ([`token`], §11.4): the token machinery
-//!   (duplicate → `DISABLE_MAX_PRIVILEGE`) is implemented and verified by
-//!   the probe; creating processes *with* the token is not wired into the
-//!   spawn path in the MVP, so `privilege_dropping` reports
-//!   `NotConfigured` — the child keeps the caller's privileges.
+//! * **Restricted Token** ([`token`] + [`spawn`], §11.4): every sandboxed
+//!   child is created via `CreateProcessAsUserW` with a primary token
+//!   derived through `DuplicateTokenEx` → `CreateRestrictedToken`
+//!   (`DISABLE_MAX_PRIVILEGE`), self-managed pipes and a
+//!   `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` inheritance allowlist. The probe
+//!   verifies the full path functionally (spawn a trivial child with the
+//!   token, require exit 0), so `privilege_dropping` reports `Available`
+//!   only where restricted-token spawn actually works.
 //! * **AppContainer** ([`appcontainer`], §11.5): detection facts only;
 //!   profile-creation machinery stays out until real security validation
 //!   confirms the isolation boundary (§11.5 requirement).
@@ -32,6 +35,7 @@
 
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
+pub mod cmdline;
 pub mod limits;
 pub mod probe;
 
@@ -39,6 +43,8 @@ pub mod probe;
 pub mod appcontainer;
 #[cfg(windows)]
 pub mod job;
+#[cfg(windows)]
+pub mod spawn;
 #[cfg(windows)]
 pub mod token;
 
@@ -276,8 +282,8 @@ impl SandboxProvider for WindowsProvider {
         if diagnostics.is_empty() {
             diagnostics.push(Diagnostic::info(
                 codes::CAPABILITY_UNVERIFIED,
-                "MVP scope: Job Object limits + whole-tree termination only; \
-                 no filesystem/network isolation (§11.3) and no privilege reduction yet (§11.4)",
+                "MVP scope: Job Object limits + whole-tree termination + restricted-token \
+                 spawn (§11.4); no filesystem/network isolation (§11.3)",
             ));
         }
 
@@ -325,11 +331,21 @@ impl SandboxProvider for WindowsProvider {
                     let _ = res.kill_all();
                 }))
             });
+            let config =
+                nsk_provider::traits::supervisor_config(&ctx.policy, ctx.events, platform_kill);
 
-            let process = nsk_supervisor::monitor::spawn(
-                process_spec,
-                nsk_provider::traits::supervisor_config(&ctx.policy, ctx.events, platform_kill),
-            )?;
+            // §11.4: when the effective policy carries privilege dropping,
+            // the child is created with a restricted primary token via
+            // CreateProcessAsUserW + self-managed pipes. Fail closed: token
+            // or spawn errors abort the run — never fall back to spawning
+            // with the caller's full privileges silently.
+            let process = if ctx.policy.applied.security.drop_privileges.is_available() {
+                let token = crate::token::RestrictedToken::from_current_process()?;
+                let child = crate::spawn::spawn_with_token(&process_spec, &token)?;
+                nsk_supervisor::monitor::spawn_pre_spawned(child, process_spec, config)
+            } else {
+                nsk_supervisor::monitor::spawn(process_spec, config)?
+            };
 
             // Attach to the job object (assign + resume); fail closed on
             // error (kill + cancel first).
@@ -440,7 +456,7 @@ mod tests {
             );
             assert_eq!(
                 caps.security.privilege_dropping,
-                CapabilityStatus::NotConfigured
+                CapabilityStatus::Available
             );
         } else {
             assert_eq!(caps.resources.job_objects, CapabilityStatus::Unsupported);

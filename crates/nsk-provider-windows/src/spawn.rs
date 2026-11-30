@@ -1,0 +1,298 @@
+//! Restricted-token process creation (§11.4) — `CreateProcessAsUserW` with
+//! self-managed pipes, feeding the supervisor's [`PreSpawnedChild`] path.
+//!
+//! std/tokio cannot spawn with an alternate token, so the provider builds
+//! the spawn itself:
+//!
+//! * three anonymous pipes (stdin/stdout/stderr); the child ends are
+//!   inheritable, the parent ends are stripped of `HANDLE_FLAG_INHERIT`;
+//! * `STARTUPINFOEXW` + `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` so the child
+//!   inherits **exactly** the three pipe ends — never unrelated inheritable
+//!   handles (other sandboxes' pipe ends during concurrent spawns, console
+//!   handles, …). `bInheritHandles=TRUE` without an allowlist would leak
+//!   every inheritable handle in this process into the sandbox;
+//! * `CREATE_SUSPENDED` (from the caller's `ProcessSpec.creation_flags`) so
+//!   the supervisor can place the child under the Job Object before its
+//!   first instruction — the same no-escape-window contract as the
+//!   std-spawn path (§11.3);
+//! * the exit future waits on the process handle on the blocking pool and
+//!   reads the exit code via `GetExitCodeProcess`; dropping it terminates
+//!   the process (kill-on-drop parity with the tokio path).
+
+use std::os::windows::ffi::OsStrExt;
+use std::os::windows::io::FromRawHandle;
+
+use nsk_core::error::SandboxError;
+use nsk_core::result::ExitInfo;
+use nsk_supervisor::monitor::{ChildExit, ChildExitFuture, PreSpawnedChild};
+use nsk_supervisor::process::ProcessSpec;
+use windows_sys::Win32::Foundation::{
+    CloseHandle, HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation, WAIT_FAILED,
+};
+use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+use windows_sys::Win32::System::Pipes::CreatePipe;
+use windows_sys::Win32::System::Threading::{
+    CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW, DeleteProcThreadAttributeList,
+    EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess, INFINITE, InitializeProcThreadAttributeList,
+    LPPROC_THREAD_ATTRIBUTE_LIST, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_INFORMATION,
+    STARTF_USESTDHANDLES, STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute,
+    WaitForSingleObject,
+};
+
+use crate::cmdline;
+use crate::token::{RestrictedToken, last_error};
+
+/// Owns a handle until [`HandleGuard::disarm`] hands ownership away.
+struct HandleGuard(HANDLE);
+
+impl HandleGuard {
+    fn disarm(self) -> HANDLE {
+        let h = self.0;
+        std::mem::forget(self);
+        h
+    }
+}
+
+impl Drop for HandleGuard {
+    fn drop(&mut self) {
+        // SAFETY: the guard owns the handle until disarmed.
+        unsafe { CloseHandle(self.0) };
+    }
+}
+
+/// Deletes the proc-thread attribute list on scope exit.
+struct AttrListGuard(LPPROC_THREAD_ATTRIBUTE_LIST);
+
+impl Drop for AttrListGuard {
+    fn drop(&mut self) {
+        // SAFETY: the list was successfully initialized by the creator.
+        unsafe { DeleteProcThreadAttributeList(self.0) };
+    }
+}
+
+/// Owns the child process handle inside the exit future: waits, reads the
+/// exit code, and terminates the process when dropped without a completed
+/// wait (kill-on-drop parity with the tokio spawn path).
+struct ProcessHandleGuard(HANDLE);
+
+impl Drop for ProcessHandleGuard {
+    fn drop(&mut self) {
+        // SAFETY: the guard owns the handle. Terminating an already-exited
+        // process is a harmless error (ERROR_ACCESS_DENIED), so the normal
+        // path needs no disarm.
+        unsafe {
+            let _ = TerminateProcess(self.0, 1);
+            CloseHandle(self.0);
+        }
+    }
+}
+
+fn spawn_err(context: &str) -> SandboxError {
+    SandboxError::Spawn(format!("{context} failed: {}", last_error()))
+}
+
+/// Create one anonymous pipe; returns (read, write). Both ends inheritable
+/// (the caller strips inheritance from the parent end).
+fn create_pipe(sa: &SECURITY_ATTRIBUTES) -> Result<(HANDLE, HANDLE), SandboxError> {
+    let mut read: HANDLE = std::ptr::null_mut();
+    let mut write: HANDLE = std::ptr::null_mut();
+    // SAFETY: documented CreatePipe protocol; the guard-owning caller closes
+    // both ends on every path.
+    let rc = unsafe { CreatePipe(&mut read, &mut write, sa, 0) };
+    if rc == 0 {
+        return Err(spawn_err("CreatePipe"));
+    }
+    Ok((read, write))
+}
+
+/// Encode an OsStr argument as UTF-16 (lossless on Windows).
+fn wide_arg(s: &std::ffi::OsStr) -> Vec<u16> {
+    s.encode_wide().collect()
+}
+
+/// Spawn `spec` with the restricted primary token `token`.
+///
+/// The child starts suspended when `spec.creation_flags` carries
+/// `CREATE_SUSPENDED` (the provider's job-assignment contract). On success
+/// the caller owns a [`PreSpawnedChild`]: the supervisor waits, collects
+/// and kills through it. On any error every handle created here is closed
+/// and no process is left behind.
+pub fn spawn_with_token(
+    spec: &ProcessSpec,
+    token: &RestrictedToken,
+) -> Result<PreSpawnedChild, SandboxError> {
+    if spec.argv.is_empty() {
+        return Err(SandboxError::Spawn("empty argv".into()));
+    }
+
+    // SAFETY: the whole function follows the documented CreateProcess
+    // protocol; every raw handle is owned by a guard from creation until
+    // ownership is transferred (disarm) or the guard closes it.
+    unsafe {
+        let sa = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: std::ptr::null_mut(),
+            bInheritHandle: 1,
+        };
+
+        // 1. Pipes: child ends stay inheritable, parent ends do not.
+        let (stdin_read, stdin_write) = create_pipe(&sa)?;
+        let stdin_read = HandleGuard(stdin_read);
+        let stdin_write = HandleGuard(stdin_write);
+        let (stdout_read, stdout_write) = create_pipe(&sa)?;
+        let stdout_read = HandleGuard(stdout_read);
+        let stdout_write = HandleGuard(stdout_write);
+        let (stderr_read, stderr_write) = create_pipe(&sa)?;
+        let stderr_read = HandleGuard(stderr_read);
+        let stderr_write = HandleGuard(stderr_write);
+
+        for parent_end in [stdin_write.0, stdout_read.0, stderr_read.0] {
+            if SetHandleInformation(parent_end, HANDLE_FLAG_INHERIT, 0) == 0 {
+                return Err(spawn_err("SetHandleInformation"));
+            }
+        }
+
+        // 2. Command line (mutable buffer with trailing NUL) + environment.
+        let args: Vec<Vec<u16>> = spec.argv.iter().map(|a| wide_arg(a)).collect();
+        let mut cmdline_buf = cmdline::quote_command_line(&args).map_err(SandboxError::Spawn)?;
+        cmdline_buf.push(0);
+        let env_block = cmdline::build_env_block(&spec.env).map_err(SandboxError::Spawn)?;
+        let cwd_buf = match &spec.cwd {
+            Some(dir) => {
+                let wide: Vec<u16> = dir.as_os_str().encode_wide().collect();
+                if wide.contains(&0) {
+                    return Err(SandboxError::Spawn("cwd contains an interior NUL".into()));
+                }
+                let mut v = wide;
+                v.push(0);
+                Some(v)
+            }
+            None => None,
+        };
+
+        // 3. Attribute list: inherit exactly the three child pipe ends.
+        let handle_list: [HANDLE; 3] = [stdin_read.0, stdout_write.0, stderr_write.0];
+        let mut attr_size = 0usize;
+        // First call reports the required size (fails with
+        // ERROR_INSUFFICIENT_BUFFER by design).
+        let _ = InitializeProcThreadAttributeList(std::ptr::null_mut(), 1, 0, &mut attr_size);
+        if attr_size == 0 {
+            return Err(spawn_err("InitializeProcThreadAttributeList(size)"));
+        }
+        let mut attr_buf = vec![0u8; attr_size];
+        let attr_list = attr_buf.as_mut_ptr() as LPPROC_THREAD_ATTRIBUTE_LIST;
+        if InitializeProcThreadAttributeList(attr_list, 1, 0, &mut attr_size) == 0 {
+            return Err(spawn_err("InitializeProcThreadAttributeList"));
+        }
+        let _attr_guard = AttrListGuard(attr_list);
+        if UpdateProcThreadAttribute(
+            attr_list,
+            0,
+            PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
+            handle_list.as_ptr() as *const core::ffi::c_void,
+            std::mem::size_of_val(&handle_list),
+            std::ptr::null_mut(),
+            std::ptr::null(),
+        ) == 0
+        {
+            return Err(spawn_err("UpdateProcThreadAttribute(handle list)"));
+        }
+
+        // 4. Startup info: explicit std handles + the attribute list.
+        let mut si: STARTUPINFOEXW = std::mem::zeroed();
+        si.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
+        si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+        si.StartupInfo.hStdInput = stdin_read.0;
+        si.StartupInfo.hStdOutput = stdout_write.0;
+        si.StartupInfo.hStdError = stderr_write.0;
+        si.lpAttributeList = attr_list;
+
+        // 5. Create the process with the restricted token.
+        let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
+        let flags = spec.creation_flags | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT;
+        let rc = CreateProcessAsUserW(
+            token.raw_handle(),
+            std::ptr::null(),
+            cmdline_buf.as_mut_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            1, // inherit handles — restricted to the allowlist above
+            flags,
+            env_block.as_ptr() as *const core::ffi::c_void,
+            cwd_buf.as_ref().map_or(std::ptr::null(), |v| v.as_ptr()),
+            &si as *const STARTUPINFOEXW as *const _,
+            &mut pi,
+        );
+        if rc == 0 {
+            return Err(spawn_err("CreateProcessAsUserW"));
+        }
+
+        // 6. Hand over: child owns its pipe ends; close our copies plus the
+        // thread handle. Parent ends become std Files for the supervisor.
+        let process_handle = pi.hProcess;
+        let pid = pi.dwProcessId;
+        CloseHandle(pi.hThread);
+        drop(stdin_read);
+        drop(stdout_write);
+        drop(stderr_write);
+        let stdin_file = std::fs::File::from_raw_handle(stdin_write.disarm());
+        let stdout_file = std::fs::File::from_raw_handle(stdout_read.disarm());
+        let stderr_file = std::fs::File::from_raw_handle(stderr_read.disarm());
+
+        // 7. Exit future: wait + exit code on the blocking pool. The handle
+        // crosses threads as an isize (raw pointers are not Send).
+        let process_handle = process_handle as isize;
+        let exit: ChildExitFuture = Box::pin(async move {
+            let join = tokio::task::spawn_blocking(move || {
+                let guard = ProcessHandleGuard(process_handle as HANDLE);
+                // SAFETY: the guard owns a valid process handle (the
+                // enclosing unsafe block covers this closure lexically).
+                let rc = WaitForSingleObject(guard.0, INFINITE);
+                if rc == WAIT_FAILED {
+                    return Err(format!("WaitForSingleObject failed: {}", last_error()));
+                }
+                let mut code = 0u32;
+                if GetExitCodeProcess(guard.0, &mut code) == 0 {
+                    return Err(format!("GetExitCodeProcess failed: {}", last_error()));
+                }
+                Ok(code as i32)
+            })
+            .await;
+            match join {
+                Ok(Ok(code)) => ChildExit::Exited(ExitInfo::from_exit_code(code)),
+                Ok(Err(msg)) => ChildExit::WaitFailed(msg),
+                Err(e) => ChildExit::WaitFailed(format!("wait task failed: {e}")),
+            }
+        });
+
+        Ok(PreSpawnedChild {
+            pid,
+            exit,
+            stdin: Some(stdin_file),
+            stdout: stdout_file,
+            stderr: stderr_file,
+        })
+    }
+}
+
+/// Functional verification for the probe (§2.6): spawn a trivial child
+/// *with the restricted token* through the real pipe path and require exit
+/// code 0. Runs the wait on the current async runtime.
+pub async fn verify_restricted_spawn(token: &RestrictedToken) -> Result<(), SandboxError> {
+    let spec = ProcessSpec::new("cmd.exe").arg("/C").arg("exit 0");
+    let child = spawn_with_token(&spec, token)?;
+    let waited = tokio::time::timeout(std::time::Duration::from_secs(15), child.exit).await;
+    match waited {
+        Ok(ChildExit::Exited(info)) if info.exit_code == Some(0) => Ok(()),
+        Ok(ChildExit::Exited(info)) => Err(SandboxError::Isolation(format!(
+            "restricted-token probe child exited with {:?} (expected 0)",
+            info.exit_code
+        ))),
+        Ok(ChildExit::WaitFailed(msg)) => Err(SandboxError::Isolation(format!(
+            "restricted-token probe child wait failed: {msg}"
+        ))),
+        Err(_) => Err(SandboxError::Isolation(
+            "restricted-token probe child did not exit within 15s".into(),
+        )),
+    }
+}
