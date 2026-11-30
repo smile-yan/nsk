@@ -379,9 +379,15 @@ impl SandboxProvider for LinuxProvider {
                     };
                     let profile = SeccompProfile::validated_default(arch, action);
                     let dir = tempfile_dir()?;
-                    let path = crate::seccomp::write_profile_file(&profile, &dir).map_err(|e| {
-                        SandboxError::Isolation(format!("write seccomp profile: {e}"))
-                    })?;
+                    // The profile file is per sandbox: concurrent sandboxes
+                    // (or test threads) with different profiles must never
+                    // share a path — the pre-exec fd would then read the
+                    // wrong filter.
+                    let stem = format!("nsk-seccomp-{}", ctx.id);
+                    let path =
+                        crate::seccomp::write_profile_file(&profile, &dir, &stem).map_err(|e| {
+                            SandboxError::Isolation(format!("write seccomp profile: {e}"))
+                        })?;
                     info!(path = %path.display(), profile = %crate::seccomp::describe(&profile), "seccomp profile prepared");
                     diagnostics.push(Diagnostic::info(
                         codes::CAPABILITY_UNVERIFIED,

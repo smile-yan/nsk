@@ -199,8 +199,18 @@ impl SeccompProfile {
 /// The validated default allowlist (§10.8).
 ///
 /// Numbers are the stable Linux syscall tables for x86_64 and aarch64,
-/// cross-checked against `asm/unistd_64.h` and `asm-generic/unistd.h`
-/// (aarch64) and validated at runtime by `tests/seccomp_linux.rs`.
+/// cross-checked against `linux/arch/x86/entry/syscalls/syscall_64.tbl`,
+/// `asm-generic/unistd.h` (aarch64) and libseccomp's canonical tables, and
+/// validated at runtime by `tests/seccomp_linux.rs`.
+///
+/// Coverage is the *effective* surface of representative console workloads
+/// (shell, coreutils, sort/tr/grep/sed, tar/gzip, python, compiler driver),
+/// enumerated by tracing them under the same mount/net namespace the sandbox
+/// uses. Start-up glue belongs to that surface: without `arch_prctl` on
+/// x86_64 (TLS `ARCH_SET_FS`) or `getpgid` on both architectures (shell job
+/// control) *every* program fails before it can run — an allowlist that only
+/// considers what a program does "on its own" is not sufficient.
+///
 /// Excluded on purpose: socket family (net namespace already removes
 /// interfaces), ptrace, mount/umount, chroot, kexec, bpf, perf, keyring,
 /// module loading, setuid/setgid/setgroups (the sandbox never gains
@@ -226,12 +236,14 @@ pub fn default_allowlist(arch: SeccompArch) -> Vec<i32> {
             39, 110, 186, // getpid, getppid, gettid
             102, 104, 107, 108, // getuid, getgid, geteuid, getegid
             118, 120, // getresuid, getresgid
+            111, 115, 121, // getpgrp, getgroups, getpgid (job control: bash getpgrp)
             109, // setpgid
             56, 57, 58, 59, // clone, fork, vfork, execve
             60, 231, // exit, exit_group
             61, 62, 234, // wait4, kill, tgkill
             63,  // uname
             157, // prctl (glibc startup)
+            158, // arch_prctl (x86_64 TLS: ARCH_SET_FS — every program dies without it)
             202, // futex
             204, // sched_getaffinity (get only — 203 is sched_setaffinity)
             218, // set_tid_address
@@ -255,7 +267,10 @@ pub fn default_allowlist(arch: SeccompArch) -> Vec<i32> {
             95,  // umask
             22, 293, // pipe, pipe2
             217, // getdents64
-            137, // statfs
+            137, 138, // statfs, fstatfs
+            280, // utimensat (touch, cp -p)
+            326, // copy_file_range (cp)
+            192, 194, // lgetxattr, listxattr (xattr-preserving copies)
             // epoll / poll
             213, 291, 232, 233,
             281, // epoll_create, epoll_create1, epoll_wait, epoll_ctl, epoll_pwait
@@ -289,6 +304,7 @@ pub fn default_allowlist(arch: SeccompArch) -> Vec<i32> {
             172, 173, 178, // getpid, getppid, gettid
             174, 176, 175, 177, // getuid, getgid, geteuid, getegid
             148, 150, // getresuid, getresgid
+            155, 158, // getpgid (job control: bash getpgrp), getgroups
             154, // setpgid
             220, 221, // clone, execve
             93, 94, // exit, exit_group
@@ -312,11 +328,14 @@ pub fn default_allowlist(arch: SeccompArch) -> Vec<i32> {
             276, // renameat2
             36, 78, // symlinkat, readlinkat
             52, 53, // fchmod, fchmodat
-            55, 54,  // fchown, fchownat
-            59,  // pipe2
-            61,  // getdents64
-            32,  // flock
-            43,  // statfs
+            55, 54, // fchown, fchownat
+            59, // pipe2
+            61, // getdents64
+            32, // flock
+            43, 44,  // statfs, fstatfs
+            88,  // utimensat (touch, cp -p)
+            285, // copy_file_range (cp)
+            9, 11,  // lgetxattr, listxattr (xattr-preserving copies)
             166, // umask
             // epoll / poll
             20, 21, 22, // epoll_create1, epoll_ctl, epoll_pwait
@@ -336,12 +355,17 @@ pub fn default_allowlist(arch: SeccompArch) -> Vec<i32> {
     list
 }
 
-/// Convenience: write a profile to `dir` and return its path.
+/// Convenience: write a profile to `<dir>/<stem>.bpf` and return its path.
+///
+/// `stem` must be unique per sandbox: the profile file is opened pre-exec and
+/// handed to bwrap, so two sandboxes sharing a file name would race and one
+/// of them could start under the other's filter.
 pub fn write_profile_file(
     profile: &SeccompProfile,
     dir: &std::path::Path,
+    stem: &str,
 ) -> std::io::Result<PathBuf> {
-    let path = dir.join("nsk-seccomp.bpf");
+    let path = dir.join(format!("{stem}.bpf"));
     profile.write_to(&path)?;
     Ok(path)
 }
@@ -475,32 +499,45 @@ mod tests {
         );
     }
 
+    /// Security-relevant syscalls must never be allowlisted, on either arch.
+    /// Numbers are cross-checked against libseccomp's canonical tables (the
+    /// previous hand-written version asserted `io_cancel` where it meant
+    /// `setuid` on aarch64, which made that check vacuous).
     #[test]
     fn dangerous_syscalls_never_allowed() {
-        for arch in [SeccompArch::X86_64, SeccompArch::Aarch64] {
+        for (arch, nr, name) in [
+            (SeccompArch::X86_64, 41, "socket"),
+            (SeccompArch::X86_64, 42, "connect"),
+            (SeccompArch::X86_64, 53, "socketpair"),
+            (SeccompArch::X86_64, 101, "ptrace"),
+            (SeccompArch::X86_64, 105, "setuid"),
+            (SeccompArch::X86_64, 116, "setgroups"),
+            (SeccompArch::X86_64, 161, "chroot"),
+            (SeccompArch::X86_64, 165, "mount"),
+            (SeccompArch::X86_64, 250, "keyctl"),
+            (SeccompArch::X86_64, 272, "unshare"),
+            (SeccompArch::X86_64, 298, "perf_event_open"),
+            (SeccompArch::X86_64, 308, "setns"),
+            (SeccompArch::X86_64, 321, "bpf"),
+            (SeccompArch::Aarch64, 40, "mount"),
+            (SeccompArch::Aarch64, 51, "chroot"),
+            (SeccompArch::Aarch64, 97, "unshare"),
+            (SeccompArch::Aarch64, 117, "ptrace"),
+            (SeccompArch::Aarch64, 146, "setuid"),
+            (SeccompArch::Aarch64, 159, "setgroups"),
+            (SeccompArch::Aarch64, 198, "socket"),
+            (SeccompArch::Aarch64, 199, "socketpair"),
+            (SeccompArch::Aarch64, 203, "connect"),
+            (SeccompArch::Aarch64, 219, "keyctl"),
+            (SeccompArch::Aarch64, 241, "perf_event_open"),
+            (SeccompArch::Aarch64, 268, "setns"),
+            (SeccompArch::Aarch64, 280, "bpf"),
+        ] {
             let p = SeccompProfile::validated_default(arch, SeccompDefaultAction::ErrnoPerm);
-            let s = &p.allowed_syscalls;
-            // socket(41 x86_64), ptrace(101 x86_64 / 117 aarch64),
-            // mount(165 x86_64 / 40 aarch64), bpf(321 x86_64 / 280 aarch64),
-            // setuid(105 x86_64 / 106 aarch64), chroot(161 x86_64 / 51? no).
-            if arch == SeccompArch::X86_64 {
-                assert!(!s.contains(&41), "socket must be excluded");
-                assert!(!s.contains(&101), "ptrace must be excluded");
-                assert!(!s.contains(&165), "mount must be excluded");
-                assert!(!s.contains(&321), "bpf must be excluded");
-                assert!(!s.contains(&105), "setuid must be excluded");
-                assert!(!s.contains(&161), "chroot must be excluded");
-                assert!(!s.contains(&298), "perf_event_open must be excluded");
-                assert!(!s.contains(&250), "keyctl must be excluded");
-            } else {
-                assert!(!s.contains(&117), "ptrace(aarch64) must be excluded");
-                assert!(!s.contains(&40), "mount(aarch64) must be excluded");
-                assert!(!s.contains(&280), "bpf(aarch64) must be excluded");
-                assert!(!s.contains(&106), "setuid(aarch64) must be excluded");
-                assert!(!s.contains(&51), "chroot(aarch64) must be excluded");
-                assert!(!s.contains(&198), "socket(aarch64) must be excluded");
-                assert!(!s.contains(&3), "io_cancel(aarch64) must be excluded");
-            }
+            assert!(
+                !p.allowed_syscalls.contains(&nr),
+                "{name} ({nr}) must stay excluded on {arch:?}"
+            );
         }
     }
 
@@ -521,7 +558,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let profile =
             SeccompProfile::validated_default(SeccompArch::X86_64, SeccompDefaultAction::ErrnoPerm);
-        let path = write_profile_file(&profile, dir.path()).unwrap();
+        let path = write_profile_file(&profile, dir.path(), "nsk-seccomp").unwrap();
         let bytes = std::fs::read(&path).unwrap();
         assert_eq!(bytes, profile.build_bpf());
     }

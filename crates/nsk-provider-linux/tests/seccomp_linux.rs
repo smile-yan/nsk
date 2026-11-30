@@ -13,6 +13,15 @@
 //! They run **only on Linux** with bubblewrap available (same skip policy as
 //! `isolation_linux.rs`) and are executed by the linux-tests CI job (x86_64)
 //! plus local aarch64 validation.
+//!
+//! Coverage note (§10.8): an allowlist must include the syscalls a process
+//! needs *to start at all*, not just the ones its "business logic" uses.
+//! `arch_prctl` (x86_64 TLS setup) and `getpgid` (shell job control) are the
+//! classic traps: with them missing, default-EPERM breaks every program and
+//! KILL_THREAD kills it at exec — the workloads below fail while the BPF
+//! itself is perfectly valid. The tables are therefore derived from traces of
+//! representative console workloads run under the same namespaces the
+//! provider builds, not only from what those programs visibly do.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -78,8 +87,16 @@ fn which(name: &str) -> bool {
         .any(|dir| dir.join(name).is_file())
 }
 
+/// Absolute path of a `/usr/bin` tool, if present: the sandbox only exposes
+/// `/usr`, so PATH lookups must be resolved to reachable absolute paths.
+fn usr_bin(name: &str) -> Option<std::path::PathBuf> {
+    let path = std::path::Path::new("/usr/bin").join(name);
+    path.is_file().then_some(path)
+}
+
 /// §10.8 compatibility: the allowlist must cover the syscall surface of
-/// ordinary console programs — file I/O, pipes, directory listing, sorting.
+/// ordinary console programs — file I/O, pipes, directory listing, copies,
+/// archive round-trips — and the start-up glue they all rely on.
 #[tokio::test]
 async fn compatible_profile_runs_ordinary_programs() {
     let Some(rt) = build_runtime(SeccompChoice::Compatible).await else {
@@ -87,9 +104,17 @@ async fn compatible_profile_runs_ordinary_programs() {
     };
     let result = rt
         .execute(spec(CommandSpec::new("/bin/sh").arg("-c").arg(
-            "echo data > f.txt && cat f.txt && \
-                 printf 'b\\na\\n' | sort | tr '\\n' ' ' && \
-                 ls / >/dev/null && echo DONE",
+            "set -e; \
+                 echo data > f.txt && cat f.txt && \
+                 cp f.txt g.txt && mv g.txt h.txt && rm -f h.txt && \
+                 printf 'b\\na\\n' | sort | tr '\\n' ' ' && echo && \
+                 grep -q data f.txt && sed -n 1p f.txt && \
+                 mkdir -p d1 && rmdir d1 && \
+                 ln -s f.txt l.txt && readlink l.txt >/dev/null && rm -f l.txt && \
+                 touch -d 2020-01-01 f.txt && \
+                 tar cf t.tar f.txt && tar tf t.tar >/dev/null && rm -f t.tar && \
+                 ls -l f.txt >/dev/null && stat f.txt >/dev/null && \
+                 id >/dev/null && df -h / >/dev/null && echo DONE",
         )))
         .await
         .unwrap();
@@ -142,33 +167,51 @@ async fn compatible_profile_denies_socket_with_eperm() {
 
 /// §10.8 enforcement, strict mode: an off-list syscall kills the thread
 /// (SECCOMP_RET_KILL_THREAD) — the process must not exit successfully.
+///
+/// The probe carries its own positive control. Bash cannot be used here:
+/// glibc's user lookups make it open the nscd socket during start-up, so
+/// under KILL_THREAD it dies before it can reach any `/dev/tcp` probe — the
+/// test would pass for the wrong reason. CPython starts fine under the
+/// profile, reports `ALIVE` on unbuffered stderr and only then calls
+/// `socket()`: `ALIVE` proves the profile permits start-up, and the absence
+/// of both `PermissionError` and `SURVIVED` proves the call never returned
+/// (a returned EPERM surfaces as a traceback, i.e. compatible semantics).
 #[tokio::test]
 async fn strict_profile_kills_on_denied_syscall() {
-    if !which("bash") {
-        eprintln!("skipping: bash not available for /dev/tcp probe");
+    let Some(python) = usr_bin("python3") else {
+        eprintln!("skipping: python3 not available for the socket() probe");
         return;
-    }
+    };
     let Some(rt) = build_runtime(SeccompChoice::Strict).await else {
         return;
     };
+    let probe = "import sys; sys.stderr.write('ALIVE\\n'); sys.stderr.flush(); \
+         import socket; socket.socket(); \
+         sys.stderr.write('SURVIVED\\n'); sys.stderr.flush()";
     let result = rt
-        .execute(spec(
-            CommandSpec::new("/bin/bash")
-                .arg("-c")
-                .arg("exec 3<>/dev/tcp/127.0.0.1/9; echo SURVIVED"),
-        ))
+        .execute(spec(CommandSpec::new(python).arg("-c").arg(probe)))
         .await
         .unwrap();
+    let err = result.output.stderr.text();
     assert_eq!(
         result.status,
         SandboxStatus::NonZeroExit,
-        "strict profile must kill on socket(), got {:?} ({})",
-        result.status,
-        result.output.stdout.text()
+        "strict profile must kill on socket(), got {:?} ({err})",
+        result.status
     );
     assert!(
-        !result.output.stdout.text().contains("SURVIVED"),
-        "process survived a denied syscall under the strict profile"
+        err.contains("ALIVE"),
+        "the probe never started — the strict profile denies start-up syscalls, \
+         so the kill assertion would be vacuous: {err}"
+    );
+    assert!(
+        !err.contains("PermissionError"),
+        "socket() raised an error instead of killing the thread — the profile \
+         is behaving like compatible mode: {err}"
+    );
+    assert!(
+        !err.contains("SURVIVED"),
+        "process survived a denied syscall under the strict profile: {err}"
     );
 }
 
@@ -214,4 +257,30 @@ fn profile_matches_host_architecture() {
             profile.arch
         );
     });
+}
+
+/// Start-up glue is part of the required surface (§10.8).
+///
+/// This is the regression guard for the failure where the allowlist was
+/// "valid" BPF and still broke every program on the target host: x86_64
+/// cannot run any dynamically linked binary without `arch_prctl(ARCH_SET_FS)`
+/// (TLS), and shells cannot initialise job control without `getpgid`. The
+/// table is checked without bubblewrap so the diagnosis does not depend on
+/// the launcher being installed.
+#[test]
+fn startup_glue_syscalls_are_allowlisted() {
+    use nsk_provider_linux::SeccompArch;
+    use nsk_provider_linux::seccomp::{SeccompDefaultAction, SeccompProfile};
+
+    for (arch, nr, name) in [
+        (SeccompArch::X86_64, 158, "arch_prctl (TLS setup)"),
+        (SeccompArch::X86_64, 121, "getpgid (job control)"),
+        (SeccompArch::Aarch64, 155, "getpgid (job control)"),
+    ] {
+        let profile = SeccompProfile::validated_default(arch, SeccompDefaultAction::ErrnoPerm);
+        assert!(
+            profile.allowed_syscalls.contains(&nr),
+            "{arch:?} allowlist is missing {name} ({nr}): programs die at start-up"
+        );
+    }
 }
