@@ -204,7 +204,12 @@ fn spawn_inner(
         let env_block = cmdline::build_env_block(&spec.env).map_err(SandboxError::Spawn)?;
         let cwd_buf = match &spec.cwd {
             Some(dir) => {
-                let wide: Vec<u16> = dir.as_os_str().encode_wide().collect();
+                // Canonicalized workspace roots carry the `\\?\` verbatim
+                // prefix; a child that parses its own cwd (cmd.exe) reads it
+                // as a UNC path and falls back to `C:\Windows`, so every
+                // child-facing path is normalized first.
+                let plain = cmdline::child_path(dir);
+                let wide: Vec<u16> = plain.as_os_str().encode_wide().collect();
                 if wide.contains(&0) {
                     return Err(SandboxError::Spawn("cwd contains an interior NUL".into()));
                 }

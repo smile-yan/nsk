@@ -166,6 +166,42 @@ pub fn wide_null(s: &str) -> Result<Vec<u16>, String> {
     Ok(v)
 }
 
+/// Path text safe to hand to a **child** process (its cwd or an
+/// environment value), with the `\\?\` verbatim prefix stripped.
+///
+/// `CreateProcess` itself accepts verbatim paths, but the child re-parses
+/// them: `cmd.exe` reads `\\?\C:\…` as a UNC path, prints "UNC paths are
+/// not supported. Defaulting to Windows directory." and then resolves
+/// relative commands under `C:\Windows` — i.e. outside every granted scope
+/// (Windows CI, 2026-11-30). Workspace roots are canonicalized with
+/// `std::fs::canonicalize`, which yields the verbatim form on Windows, so
+/// every child-facing use must be normalized.
+///
+/// The verbatim form is kept when the plain path would not be usable
+/// anyway (beyond the legacy `MAX_PATH` limit): there, dropping the prefix
+/// would trade one failure for another.
+pub fn child_path(path: &std::path::Path) -> std::path::PathBuf {
+    /// Longest plain path that still fits the legacy limit (259 chars +
+    /// NUL); conservative on purpose.
+    const PLAIN_LIMIT: usize = 259;
+
+    let Some(text) = path.to_str() else {
+        return path.to_path_buf();
+    };
+    let plain = if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = text.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        return path.to_path_buf();
+    };
+    if plain.len() <= PLAIN_LIMIT {
+        std::path::PathBuf::from(plain)
+    } else {
+        path.to_path_buf()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -288,5 +324,46 @@ mod tests {
         let v = wide_null("cmd").unwrap();
         assert_eq!(v, vec![0x63, 0x6D, 0x64, 0]);
         assert!(wide_null("a\0b").is_err());
+    }
+
+    /// `std::fs::canonicalize` yields `\\?\C:\…` on Windows; children that
+    /// parse their own cwd (cmd.exe: "UNC paths are not supported") choke
+    /// on it, so child-facing text drops the prefix.
+    #[test]
+    fn child_path_strips_the_verbatim_prefix() {
+        let cases = [
+            (
+                r"\\?\C:\Users\ci\AppData\Local\Temp\x",
+                r"C:\Users\ci\AppData\Local\Temp\x",
+            ),
+            (r"\\?\UNC\server\share\dir", r"\\server\share\dir"),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(
+                child_path(std::path::Path::new(input)),
+                std::path::PathBuf::from(expected),
+                "{input} must be handed to a child as {expected}"
+            );
+        }
+        // Already-plain paths are untouched (no slash rewriting).
+        assert_eq!(
+            child_path(std::path::Path::new(r"C:\Windows\System32")),
+            std::path::PathBuf::from(r"C:\Windows\System32")
+        );
+        assert_eq!(
+            child_path(std::path::Path::new("/tmp/work")),
+            std::path::PathBuf::from("/tmp/work")
+        );
+    }
+
+    /// Beyond the legacy limit the verbatim form is the only usable one, so
+    /// it is kept rather than traded for a different failure.
+    #[test]
+    fn child_path_keeps_verbatim_form_when_too_long() {
+        let long = format!(r"\\?\C:\{}", "d".repeat(300));
+        assert_eq!(
+            child_path(std::path::Path::new(&long)),
+            std::path::PathBuf::from(&long)
+        );
     }
 }

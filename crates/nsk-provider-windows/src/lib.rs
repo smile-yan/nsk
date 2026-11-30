@@ -156,9 +156,12 @@ impl WindowsProvider {
         };
         let tmp = workspace_root.join("tmp");
         if std::fs::create_dir_all(&tmp).is_ok() {
+            // Child-facing text: the canonicalized workspace root carries
+            // the `\\?\` verbatim prefix, which tools parse as a UNC path.
+            let tmp_text = cmdline::child_path(&tmp).display().to_string();
             env.retain(|(k, _)| k != "TEMP" && k != "TMP");
-            env.push(("TEMP".into(), tmp.display().to_string()));
-            env.push(("TMP".into(), tmp.display().to_string()));
+            env.push(("TEMP".into(), tmp_text.clone()));
+            env.push(("TMP".into(), tmp_text));
         }
         for var in &spec.environment.variables {
             env.retain(|(k, _)| k != &var.key);
