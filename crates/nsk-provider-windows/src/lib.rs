@@ -13,7 +13,10 @@
 //!   limit), UI restrictions, and whole-tree termination
 //!   (`TerminateJobObject`, `KILL_ON_JOB_CLOSE` backstop). The child is
 //!   created `CREATE_SUSPENDED` and resumed only *after* job assignment —
-//!   no escape window for grandchildren.
+//!   no escape window for grandchildren. Limit crossings are reported by the
+//!   kernel through the job's completion port (notification threshold +
+//!   `JOB_OBJECT_MSG_*`), so the runtime classifies them deterministically
+//!   instead of inferring from exit codes (§7.4, [`limit_events`]).
 //! * **Restricted Token** ([`token`] + [`spawn`], §11.4): every sandboxed
 //!   child is created via `CreateProcessAsUserW` with a primary token
 //!   derived through `DuplicateTokenEx` → `CreateRestrictedToken`
@@ -51,6 +54,7 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
 pub mod cmdline;
+pub mod limit_events;
 pub mod limits;
 pub mod probe;
 

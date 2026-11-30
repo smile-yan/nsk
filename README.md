@@ -9,7 +9,8 @@ NSK 在宿主操作系统上为任意程序建立受策略约束的执行环境�
 > PoC（sandbox-exec 拒绝式 profile + 看门狗，实测验收）；Windows Provider
 > 为 Job Objects + 受限令牌 spawn（`drop_privileges` 默认开，
 > CreateProcessAsUserW 受限令牌）+ AppContainer 文件系统/网络隔离（探针按域
-> 实测安全边界后声明能力，`prepare`/`spawn`/`cleanup` 已接线）。详见
+> 实测安全边界后声明能力，`prepare`/`spawn`/`cleanup` 已接线）+ 完成端口限值
+> 事件（内存/进程数超限确定性判定，不经退出码推断）。详见
 > [docs/development-plan.md](docs/development-plan.md)。
 
 ## 快速开始
@@ -101,7 +102,7 @@ Windows Provider：[docs/windows-provider.md](docs/windows-provider.md)。
 
 ## 测试
 
-309 项测试（macOS 主机实测；Windows 主机另含 2 项仅 Windows 编译的单测与 5 项 AppContainer 套件）：单元、集成、安全（攻击矩阵）、压力（`--ignored`）、恢复，
+318 项测试（macOS 主机实测；Windows 主机另含 8 项仅 Windows 编译的单测与 5 项 AppContainer 套件）：单元、集成、安全（攻击矩阵）、压力（`--ignored`）、恢复，
 外加平台验收（Linux §20.2 隔离矩阵、macOS Seatbelt 验收、Windows Job
 Object + AppContainer 隔离验收）。所有涉及进程的测试共享单一 runtime 以避免
 SIGCHLD 竞争。详见 [docs/testing.md](docs/testing.md)。

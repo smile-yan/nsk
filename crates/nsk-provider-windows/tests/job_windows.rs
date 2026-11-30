@@ -97,26 +97,51 @@ async fn memory_limit_stops_hungry_child() {
     let Some(rt) = build_runtime().await else {
         return;
     };
-    // PowerShell allocates well above the commit limit; the job memory
-    // limit makes the allocation fail (exit != 0) and peak usage stays
-    // bounded.
+    // Allocate in 8 MB steps until the commit limit refuses a block: the
+    // job's commit charge really walks up to the limit, which is what the
+    // kernel reports. (A single 600 MB request is refused wholesale and may
+    // never charge the job at all; and the limit must leave room for
+    // powershell itself to boot, otherwise nothing ever reports.)
     let mut s = spec(CommandSpec::new("powershell.exe").args([
         "-NoProfile",
         "-Command",
-        "$b = New-Object byte[] (600MB); Start-Sleep -Seconds 30",
+        "$blocks = New-Object System.Collections.ArrayList; \
+         for ($i = 0; $i -lt 128; $i++) { try { [void]$blocks.Add((New-Object byte[] (8MB))) } catch { break } }; \
+         Start-Sleep -Seconds 3",
     ]));
-    s.policy.resources.wall_time = Duration::from_secs(30);
-    s.policy.resources.memory_bytes = 128 * 1024 * 1024;
+    s.policy.resources.wall_time = Duration::from_secs(60);
+    s.policy.resources.memory_bytes = 512 * 1024 * 1024;
     let result = rt.execute(s).await.unwrap();
-    assert_ne!(
-        result.status,
-        SandboxStatus::Success,
-        "a 600MB allocation under a 128MB commit limit must fail"
-    );
+
     let peak = result.resource_usage.memory_peak_bytes.unwrap_or(0);
     assert!(
-        peak <= 512 * 1024 * 1024,
+        peak <= 1024 * 1024 * 1024,
         "job peak memory must stay bounded near the limit (observed {peak})"
+    );
+
+    // §7.4: the crossing is kernel-reported, so the verdict is
+    // deterministic — never inferred from the exit code. Delivery of the
+    // legacy memory messages is best-effort per MSDN; the guaranteed paths
+    // are the JobObjectNotificationLimitInformation message and the sticky
+    // JobObjectLimitViolationInformation state, both of which this provider
+    // consumes.
+    let events = result
+        .resource_usage
+        .oom_events
+        .expect("memory crossings must be observable through the completion port");
+    assert!(
+        events >= 1,
+        "the job memory crossing must be reported by the kernel (notification limit + \
+         violation state): usage={:?}, exit={:?}, stderr={}",
+        result.resource_usage,
+        result.exit_info,
+        result.output.stderr.text()
+    );
+    assert_eq!(
+        result.status,
+        SandboxStatus::MemoryLimitExceeded,
+        "a confirmed memory crossing must classify deterministically: exit={:?}",
+        result.exit_info
     );
 }
 
@@ -133,10 +158,26 @@ async fn active_process_limit_blocks_children() {
     s.policy.resources.max_processes = 1;
     s.policy.process.max_processes = 1;
     let result = rt.execute(s).await.unwrap();
-    assert_ne!(
+
+    // §7.4: a refused process creation is a kernel-reported event
+    // (JOB_OBJECT_MSG_ACTIVE_PROCESS_LIMIT), not an exit-code guess.
+    let hits = result
+        .resource_usage
+        .pids_limit_hits
+        .expect("process-limit crossings must be observable through the completion port");
+    assert!(
+        hits >= 1,
+        "the refused creation must be reported by the kernel: usage={:?}, exit={:?}, \
+         stderr={}",
+        result.resource_usage,
+        result.exit_info,
+        result.output.stderr.text()
+    );
+    assert_eq!(
         result.status,
-        SandboxStatus::Success,
-        "spawning a child beyond the active-process limit must fail"
+        SandboxStatus::ProcessLimitExceeded,
+        "a confirmed process-limit refusal must classify deterministically: exit={:?}",
+        result.exit_info
     );
 }
 
@@ -159,6 +200,10 @@ async fn usage_accounting_is_collected() {
         result.resource_usage.disk_usage_bytes.is_some(),
         "job accounting must provide io counters"
     );
+    // Limit crossings are observable on every sandbox: a watched zero, not
+    // an absent mechanism (§7.4).
+    assert_eq!(result.resource_usage.oom_events, Some(0));
+    assert_eq!(result.resource_usage.pids_limit_hits, Some(0));
 }
 
 #[tokio::test]

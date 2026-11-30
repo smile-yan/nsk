@@ -37,7 +37,7 @@
 > | 12 | Diagnostics（能力报告 / 诊断码 / tracing） | ✅ 完成 |
 > | 13 | CLI（doctor / capabilities / run / inspect / cleanup） | ✅ 完成 |
 > | 14 | Stability & Security（安全 / 压力 / 恢复测试矩阵） | ✅ 完成* |
-> | 15 | Windows Provider | ✅ 完成（Job Objects + 受限令牌 spawn + AppContainer fs/network 隔离，windows CI 运行时验收） |
+> | 15 | Windows Provider | ✅ 完成（Job Objects + 受限令牌 spawn + AppContainer fs/network 隔离 + 完成端口限值事件判定，windows CI 运行时验收） |
 > | 16 | macOS Provider | ✅ 完成（Seatbelt PoC + 看门狗，macOS 本机 + CI 验收） |
 >
 > \* Linux 特定运行时路径（bwrap / cgroups / seccomp）在本开发机（macOS arm64）上完成**编译验证 + 单元测试**；**运行时隔离验收由 Linux CI 执行并通过**（CI 安装 bubblewrap，运行 §20.2 隔离/资源/安全测试、§10.8 seccomp 运行时验证与有界压力测试；2026-11-21 起全绿）。
@@ -62,7 +62,7 @@
 > ### 运行方式
 >
 > ```sh
-> cargo test --workspace                                   # 309 项测试
+> cargo test --workspace                                   # 318 项测试
 > cargo test -p nsk-runtime --test stress -- --ignored     # 压力测试
 > cargo test -p nsk-provider-linux --test isolation_linux  # Linux 隔离验收（§20.2）
 > cargo run -p nsk-cli -- doctor                           # 环境诊断

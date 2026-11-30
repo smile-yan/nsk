@@ -19,7 +19,7 @@
 | 12 | Diagnostics（§15） | ✅ 完成 | 能力报告（CLI doctor/capabilities）、结构化诊断码、tracing 日志 |
 | 13 | CLI（§ Phase 13） | ✅ 完成 | doctor/capabilities/run/inspect/cleanup + `--relax-unsupported` |
 | 14 | Stability & Security（§16） | ✅ 完成 | 安全/压力/恢复测试矩阵、CI 矩阵 |
-| 15 | Windows Provider（§11） | ✅ 完成 | **Job Objects + 受限令牌 + AppContainer 隔离**：CREATE_SUSPENDED→作业分配→恢复、内存/进程数/CPU rate 硬限、UI 限制、整树终止、用量核算；受限令牌 spawn（CreateProcessAsUserW + 自管管道 + 句柄继承白名单，探针功能验证后报 Available）；AppContainer profile + 容器 spawn（PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES）+ §11.5 真实安全验证（探针按域证明 fs 越权写拒绝/授权写允许与 network loopback 拒绝，`appcontainer_windows` 套件复核）；**fs/network 策略已接线**（能力按域声明、prepare 建 profile 并授权作用域、spawn 进容器、cleanup 删 profile）；windows CI 集成测试 |
+| 15 | Windows Provider（§11） | ✅ 完成 | **Job Objects + 受限令牌 + AppContainer 隔离**：CREATE_SUSPENDED→作业分配→恢复、内存/进程数/CPU rate 硬限、UI 限制、整树终止、用量核算、完成端口限值事件（`oom_events`/`pids_limit_hits` → 确定性判定）；受限令牌 spawn（CreateProcessAsUserW + 自管管道 + 句柄继承白名单，探针功能验证后报 Available）；AppContainer profile + 容器 spawn（PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES）+ §11.5 真实安全验证（探针按域证明 fs 越权写拒绝/授权写允许与 network loopback 拒绝，`appcontainer_windows` 套件复核）；**fs/network 策略已接线**（能力按域声明、prepare 建 profile 并授权作用域、spawn 进容器、cleanup 删 profile）；windows CI 集成测试 |
 | 16 | macOS Provider（§12） | ✅ 完成 | **Seatbelt PoC**：sandbox-exec 拒绝式 profile（workspace 写隔离 + 网络策略 + setuid 拒绝）、探针功能验证、supervisor 看门狗（内存/进程数反应式执行）、macOS 验收测试；macOS CI 覆盖 |
 | 17 | 使用示例集（文档/开发体验） | ✅ 完成 | [examples/](../examples/)（`nsk-examples`，workspace 成员）：6 个可运行单文件场景（隔离执行/资源限制/超时/事件/调度/CLI 代码路径）+ 示例目录 README，随 CI 编译与 clippy 检查 |
 
@@ -56,9 +56,14 @@
    容器内 curl 连不通 + 监听器零连接），能力报告按域声明
    `filesystem_isolation`/`network_isolation`；执行路径上 prepare 创建
    每沙盒独享 profile 并授权工作区/策略作用域、spawn 进入容器、cleanup
-   删除 profile。已知边界：无根重映射（`isolate_root` 拒绝）、无网络
+   删除 profile。限值判定已事件化（2026-11-30，§7.4）：Job 关联 IO 完成
+   端口并注册 `JobObjectNotificationLimitInformation` 阈值，内存/进程数
+   超限由内核事件（+ 持久化违约状态）确定性归类为 `MemoryLimitExceeded` /
+   `ProcessLimitExceeded`，不再由非零退出码推断。已知边界：无根重映射
+   （`isolate_root` 拒绝）、无网络
    capability（`Disabled` 之外拒绝）、写作用域 ACE + Low 标签不回滚、
-   系统树对 ALL APPLICATION PACKAGES 默认可读。
+   系统树对 ALL APPLICATION PACKAGES 默认可读、CPU rate 为节流不产生
+   限值事件。
 6. macOS：sandbox-exec 已被 Apple 废弃（PoC 级边界，探针功能验证）；
    读路径无法按路径收敛（`deny_host_paths` fail-closed）；内存/进程数
    限制为看门狗反应式执行（有超调窗口，诊断明示）。

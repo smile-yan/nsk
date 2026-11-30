@@ -3,7 +3,7 @@
 ## 运行
 
 ```sh
-cargo test --workspace                                   # 常规（约 309 项；Windows 另有 AppContainer 套件）
+cargo test --workspace                                   # 常规（约 318 项；Windows 另有 AppContainer 套件）
 cargo test -p nsk-runtime --test stress -- --ignored     # 压力（§16.5）
 NSK_STRESS_ITERS=1000 cargo test -p nsk-runtime --test stress -- --ignored
 cargo test -p nsk-provider-linux --test isolation_linux  # Linux 隔离验收（§20.2）

@@ -57,9 +57,29 @@
       规则、容器环境块必备键、prepare 建/删 profile、非隔离不建、两条
       拒绝路径);跨平台单测仍全绿,Windows 目标 `cargo check/clippy
       --target x86_64-pc-windows-msvc` 通过。
-- [ ] **JobObjectNotificationLimitInformation 事件驱动限值判定**:
-      完成端口事件替代「超限 → 非零退出码」的推断路径,使内存/进程数
-      超限产生确定性状态判定(而非 NonZeroExit)。
+- [x] **JobObjectNotificationLimitInformation 事件驱动限值判定**:
+      2026-11-30 完成。新增 `nsk-provider-windows/src/limit_events.rs`
+      (消息 → 域映射、`LimitCounters`、镜像常量,跨平台单测);`job.rs` 建
+      Job 时关联 IO 完成端口(`JOBOBJECT_ASSOCIATE_COMPLETION_PORT`)并注册
+      `JobObjectNotificationLimitInformation` job 内存阈值,`nsk-job-limits`
+      线程按消息归类(`ACTIVE_PROCESS_LIMIT` → 进程数、
+      `JOB_MEMORY_LIMIT`/`PROCESS_MEMORY_LIMIT` → 内存、
+      `NOTIFICATION_LIMIT` → 查 `JobObjectLimitViolationInformation`),
+      计数经 `observe_usage` 发布为 `ResourceUsage::oom_events`/
+      `pids_limit_hits`(运行时据此判定 `MemoryLimitExceeded`/
+      `ProcessLimitExceeded`,不再由退出码推断);按 MSDN「只有
+      `JobObjectNotificationLimitInformation` 注册的限值消息保证送达」,
+      内存域以持久化违约状态(`JobObjectLimitViolationInformation`)为主证据、
+      通知消息为即时信号,采集前再非阻塞排空端口,消除「事件 vs 采集」竞争
+      与消息被抑制的缺口;端口/阈值注册失败即中止建 Job(fail-closed),
+      `close` 用停止包唤醒并 join 监视线程(无残留线程/handle)。测试:5 项
+      跨平台单测(分类/记账消息不判定/违约状态饱和/非内存不计)+ Windows
+      单测(观测到的 0、无上限为 None)+ `job_windows` 端到端(增量分配 →
+      `oom_events >= 1` 且 `MemoryLimitExceeded`;`start /WAIT` 越限 →
+      `pids_limit_hits >= 1` 且 `ProcessLimitExceeded`)。进程数域无违约状态
+      可查、仅能依赖尽力而为的消息,投递未达时退回 `NonZeroExit`(已在
+      windows-provider.md「边界」第 7 条声明)。跨平台 318 项测试、Windows
+      目标 `cargo check/clippy --target x86_64-pc-windows-msvc` 通过。
 
 ## 二、macOS Provider 后续方向
 
@@ -131,10 +151,14 @@
 
 - 2026-11-30 已对照代码与 CI 配置逐条核查:所有 `[x]` 均有对应实现,
   所有 `[ ]` 确实尚未落地(核查同时补齐了第一、三节的现状说明)。
+- 2026-11-30 **第一节(Windows Provider 能力补齐)全部完成**:受限令牌
+  spawn、AppContainer profile + §11.5 安全验证、fs/network 策略接线、
+  完成端口限值事件判定四项均已落地并接入 Windows CI。
 - 2026-11-30 fs/network 落地后,Windows 能力矩阵的两项由 `Unsupported`
-  变为按探针结果 `Available`;`docs/windows-provider.md` 的「边界与已知
-  特性」记录了仍在的边界(无根重映射、无网络 capability、授权不回滚、
-  系统树默认可读、可执行文件祖先目录需容器可遍历)。
+  变为按探针结果 `Available`;限值判定落地后新增「限值判定(确定性)」一行,
+  `docs/windows-provider.md` 的「边界与已知特性」记录了仍在的边界(无根
+  重映射、无网络 capability、授权不回滚、系统树默认可读、可执行文件祖先
+  目录需容器可遍历、限值事件依赖内核上报、CPU rate 为节流不产生事件)。
 - 代码中无 TODO/FIXME/XXX 注释残留(已全量 grep 确认),所有待办均
   汇聚在文档层。
 - 能力报告原则:以上能力项完成并验证前,Provider 如实上报

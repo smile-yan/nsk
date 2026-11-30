@@ -2,8 +2,10 @@
 //!
 //! The probe verifies each mechanism functionally instead of assuming:
 //!
-//! * **Job Objects** — create a probe job, verify limit setting and
-//!   accounting queries succeed (always available on Windows 8+),
+//! * **Job Objects** — create a probe job, verify limit setting, the
+//!   limit-event completion port (`JobObjectNotificationLimitInformation` +
+//!   `JOBOBJECT_ASSOCIATE_COMPLETION_PORT`) and accounting queries all
+//!   succeed (always available on Windows 8+),
 //! * **Restricted token** — derive a restricted token from the caller's
 //!   token, verify no privileges remain enabled, and spawn a trivial child
 //!   with it through the real `CreateProcessAsUserW` path (§11.4),
@@ -50,7 +52,11 @@ pub async fn probe_capabilities() -> PlatformCapabilities {
 async fn probe_capabilities_windows() -> PlatformCapabilities {
     let mut diagnostics = Vec::new();
 
-    // Job Objects: functional verification.
+    // Job Objects: functional verification — creation applies the limits,
+    // associates the completion port and registers the notification
+    // threshold, so a successful create + accounting query also proves the
+    // event path that turns limit crossings into deterministic verdicts
+    // (§7.4) exists on this host.
     let job_objects = match crate::job::JobObject::create(JobLimits {
         memory_bytes: Some(64 * 1024 * 1024),
         max_processes: Some(8),
@@ -63,7 +69,8 @@ async fn probe_capabilities_windows() -> PlatformCapabilities {
             if verified {
                 diagnostics.push(Diagnostic::info(
                     codes::CAPABILITY_VERIFIED,
-                    "Job Objects verified functional (create, limits, accounting)",
+                    "Job Objects verified functional (create, limits, accounting, limit-event \
+                     completion port)",
                 ));
                 CapabilityStatus::Available
             } else {

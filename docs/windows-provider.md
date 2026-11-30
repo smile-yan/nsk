@@ -1,6 +1,6 @@
 # NSK Windows Provider（§11，Phase 15 交付：Job Objects + 受限令牌 + AppContainer 隔离）
 
-当前状态：**Job Objects + 受限令牌 spawn + AppContainer 文件系统/网络隔离（策略已接线，Windows CI 实测）**。
+当前状态：**Job Objects + 受限令牌 spawn + AppContainer 文件系统/网络隔离 + 完成端口限值事件判定（策略已接线，Windows CI 实测）**。
 Windows 没有 namespace / cgroups / POSIX rlimits，按 §11 要求独立设计安全边界：
 
 | 能力 | 状态 | 机制 |
@@ -8,6 +8,7 @@ Windows 没有 namespace / cgroups / POSIX rlimits，按 §11 要求独立设计
 | 进程集合限制（资源） | ✅ Available | Job Object memory commit / active process / CPU rate |
 | 整树终止 | ✅ Available | TerminateJobObject + KILL_ON_JOB_CLOSE 兜底 |
 | 用量核算 | ✅ Available | Job accounting（CPU 时间、IO 计数、峰值内存、进程数） |
+| 限值判定（确定性） | ✅ Available | `JobObjectNotificationLimitInformation` 阈值 + 持久化违约状态（保证）→ 内存超限 = `MemoryLimitExceeded`；完成端口 `ACTIVE_PROCESS_LIMIT` 消息（尽力而为）→ 进程数超限 = `ProcessLimitExceeded`；两者均不经退出码推断（§7.4） |
 | 文件系统隔离 | ✅ Available | AppContainer：按路径授予容器 SID 的 DACL ACE（写作用域另加 Low 完整性标签）；探针实测「授权写成功 + 越权写被拒」（§11.5） |
 | 网络隔离 | ✅ Available | AppContainer：零 capability 容器，socket 全拒（含 loopback）；探针实测「容器内 curl 连不通 + 监听器零连接」 |
 | rlimits | ❌ Unsupported | 无 POSIX rlimit 机制 |
@@ -72,9 +73,25 @@ Windows 没有 namespace / cgroups / POSIX rlimits，按 §11 要求独立设计
   `JobObjectCpuRateControlInformation`（硬限，粒度 1%）；
   另有 UI 限制（剪贴板 / 全局原子 / SYSTEMPARAMETERS / EXITWINDOWS /
   HANDLES）作为纵深防御。
-- **确定性状态判定（§7.4）**：Job 内存超限不产生内核事件，子进程以
-  非零码退出 → `NonZeroExit`（不臆断 OOM）。active process 超限表现为
-  子进程创建失败，同理。
+- **确定性状态判定（§7.4，`limit_events.rs` + `job.rs`）**：Job 与
+  **IO 完成端口**关联（`JOBOBJECT_ASSOCIATE_COMPLETION_PORT`），并以
+  `JobObjectNotificationLimitInformation` 注册 job 内存阈值；`nsk-job-limits`
+  线程持续取事件，按消息域归类——`JOB_OBJECT_MSG_ACTIVE_PROCESS_LIMIT` →
+  进程数、`JOB_OBJECT_MSG_JOB_MEMORY_LIMIT` /
+  `JOB_OBJECT_MSG_PROCESS_MEMORY_LIMIT` → 内存、
+  `JOB_OBJECT_MSG_NOTIFICATION_LIMIT` → 再查
+  `JobObjectLimitViolationInformation`（`ViolationLimitFlags`）确定域。
+  计数发布为 `ResourceUsage::oom_events` / `pids_limit_hits`，由运行时映射为
+  `MemoryLimitExceeded` / `ProcessLimitExceeded`；非零即确定判定，零即「已观测
+  且未超限」，无机制时为 `None`（缺失即信息）。按 MSDN，**只有**
+  `JobObjectNotificationLimitInformation` 注册的限值消息保证送达，其余
+  `JOB_OBJECT_MSG_*` 为「尽力而为的通知」——因此内存域的主证据是**持久化的
+  违约状态**（`JobObjectLimitViolationInformation`，采集用量时主动查询，不依赖
+  消息被取到），通知消息作为即时信号；两者任一为真即确证。采集前另做一次非
+  阻塞排空（完成端口消息在进程退出前入队），消除「事件 vs 采集」竞争。端口
+  关联或通知阈值注册失败即中止建 Job（fail-closed，宁可拒绝也不退回退出码
+  推断）。消息 → 域映射与计数为跨平台纯逻辑（`limit_events.rs`），镜像常量在
+  Windows CI 侧断言与 Win32 取值一致。
 - **fail-closed**：AppContainer 边界未验证时，fs/network 隔离请求在
   Policy Engine 即被拒绝（能力快照如实上报 Unsupported）；`isolate_root`
   或非 `Disabled` 的网络策略在 `prepare` 即被拒绝（容器无根重映射、无
@@ -101,6 +118,16 @@ Windows 没有 namespace / cgroups / POSIX rlimits，按 §11 要求独立设计
 6. **能力与机制分离的诚实性**：Job Objects 不提供 fs/network 隔离
    （§11.3），这两项能力完全由 AppContainer 提供；探针未通过时能力
    回到 Unsupported，策略请求重新 fail-closed。
+7. **限值事件的可见性边界**：按 MSDN，除
+   `JobObjectNotificationLimitInformation` 注册的限值消息外，其余
+   `JOB_OBJECT_MSG_*` 只是「尽力而为的通知」，投递不保证；且对「尚未上报
+   自身 PID」的进程，带 PID 的通知会被抑制。本 Provider 因此以**持久化违约
+   状态**（`JobObjectLimitViolationInformation`）作为内存域主证据，并且只
+   注册 job 级内存阈值（该 API 不支持进程级内存与 active process 的阈值
+   注册）；进程数域没有可查询的违约状态，只能依赖
+   `JOB_OBJECT_MSG_ACTIVE_PROCESS_LIMIT` 消息——若某次投递未到达，该次运行
+   退回 `NonZeroExit`（宁可无判定，也不臆断 OOM）。CPU rate 为硬顶节流而非
+   击杀，不产生限值事件——被节流的进程通常正常退出，状态即 `Success`。
 
 ## CLI 用法（Windows 主机）
 
@@ -117,10 +144,16 @@ diagnostics 记录全部摘除项。）
 ## 验收测试
 
 - 跨平台单测：限制翻译、命令行引号/环境块构造（`cmdline.rs`）、probe
-  诚实性（非 Windows 主机报告 Unsupported）。
+  诚实性（非 Windows 主机报告 Unsupported）、限值事件分类与计数
+  （`limit_events.rs`：消息 → 域映射、记账消息不产生判定、违约状态饱和而
+  不掩盖真实事件数、非内存违约不计）。
 - `crates/nsk-provider-windows/tests/job_windows.rs`（windows CI 运行）：
   作业内执行、整树终止、内存上限阻断大分配、active process 上限阻断
-  子进程、用量核算、strict profile 拒绝；受限令牌端到端验证
+  子进程、用量核算、strict profile 拒绝；**限值判定**：增量分配把 job
+  commit 推到上限，要求内核上报（`oom_events >= 1`）且状态为
+  `MemoryLimitExceeded`；`start /WAIT` 越限要求 `pids_limit_hits >= 1`
+  且状态为 `ProcessLimitExceeded`；普通运行断言两个计数为「观测到的 0」。
+  受限令牌端到端验证
   （`whoami /priv` 仅剩 SeChangeNotifyPrivilege、关闭 drop_privileges
   时保留完整令牌、stdin/参数经自管管道到达受限子进程）。
 - `crates/nsk-provider-windows/tests/appcontainer_windows.rs`（windows CI
@@ -133,10 +166,15 @@ diagnostics 记录全部摘除项。）
   容器环境块必备键（`LOCALAPPDATA` 等）、`prepare` 为隔离策略创建
   profile 且 cleanup 幂等删除、非隔离策略不创建 profile、
   `isolate_root` 与非 `Disabled` 网络策略被拒绝。
+- 单测（`job.rs`，windows CI 运行）：作业生命周期 + 幂等 terminate/close、
+  有上限作业的两个事件计数为「观测到的 0」、无上限作业两计数为 `None`
+  （缺失即信息）。
 
 ## 后续方向
 
-- JobObjectNotificationLimitInformation 事件（完成端口）驱动的限值判定；
 - 写作用域授权的回滚（当前 ACE / Low 标签在 cleanup 后保留）；
 - `LoopbackOnly` 支持评估（需 `NetworkIsolationSetAppContainerConfig`
-  loopback 豁免，属机器级配置）。
+  loopback 豁免，属机器级配置）；
+- 限值事件的运行中介入（当前仅用于判定：内存为预防式拒绝、进程数为拒绝
+  创建，均无需运行中击杀；若引入 CPU 时间预算，可用
+  `JOB_OBJECT_CPU_RATE_CONTROL_NOTIFY` 事件化）。
