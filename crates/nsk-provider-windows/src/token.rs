@@ -15,10 +15,10 @@
 use nsk_core::error::SandboxError;
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
 use windows_sys::Win32::Security::{
-    AllocateAndInitializeSid, CreateRestrictedToken, DISABLE_MAX_PRIVILEGE, DuplicateTokenEx,
-    FreeSid, GetTokenInformation, SECURITY_NT_AUTHORITY, SECURITY_WORLD_SID_AUTHORITY,
-    SID_AND_ATTRIBUTES, SecurityAnonymous, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_ELEVATION,
-    TOKEN_GROUPS, TOKEN_PRIVILEGES, TOKEN_QUERY, TOKEN_USER, TokenLogonSid, TokenPrimary,
+    AllocateAndInitializeSid, CreateRestrictedToken, DISABLE_MAX_PRIVILEGE, FreeSid,
+    GetTokenInformation, SECURITY_NT_AUTHORITY, SECURITY_WORLD_SID_AUTHORITY, SID_AND_ATTRIBUTES,
+    TOKEN_ADJUST_DEFAULT, TOKEN_ADJUST_SESSIONID, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE,
+    TOKEN_ELEVATION, TOKEN_GROUPS, TOKEN_PRIVILEGES, TOKEN_QUERY, TOKEN_USER, TokenLogonSid,
     TokenPrivileges, TokenUser,
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
@@ -44,32 +44,45 @@ unsafe impl Sync for RestrictedToken {}
 
 impl RestrictedToken {
     /// Derive a restricted primary token with all privileges removed from
-    /// the current process token (Win32 keeps `SeChangeNotifyPrivilege`).
+    /// the current process token (Win32 keeps `SeChangeNotifyPrivilege`)
+    /// plus the [`RestrictingSids`] list.
     ///
-    /// `CreateRestrictedToken` requires no special privilege, so this
-    /// works for ordinary user processes (probed/verified, not assumed).
+    /// The derivation is deliberately a *single* `CreateRestrictedToken`
+    /// directly on the process-token handle — **no `DuplicateTokenEx`
+    /// before or after**. `CreateProcessAsUserW` is usable without
+    /// `SeAssignPrimaryTokenPrivilege` only when the kernel's lineage
+    /// check accepts the token as derived from the *calling process's
+    /// primary token* (`PspSetPrimaryToken` → `SeIsTokenChild`/
+    /// `SeIsTokenSibling`, comparing the token's `ParentTokenId` against
+    /// the process token's `TokenId`/`ParentTokenId`). Every intermediate
+    /// duplication rewrites `ParentTokenId` and silently breaks that
+    /// exemption, surfacing as `ERROR_PRIVILEGE_NOT_HELD` (1314) — this is
+    /// exactly how Chromium and other sandbox brokers build the token.
+    ///
+    /// The process-token handle is opened with the full access mask the
+    /// spawn paths need up front (`CreateRestrictedToken`'s output handle
+    /// mirrors the source handle's granted access — observed: a source
+    /// without `TOKEN_ASSIGN_PRIMARY` yields `ERROR_ACCESS_DENIED` (5) at
+    /// spawn). `TOKEN_ADJUST_DEFAULT`/`TOKEN_ADJUST_SESSIONID` are the
+    /// undocumented-but-required rights for the `CreateProcessWithTokenW`
+    /// (seclogon) fallback in [`crate::spawn`].
+    ///
+    /// # Errors
+    /// Win32 failures — surfaced honestly so the probe reports the
+    /// mechanism unavailable instead of assuming it works (§2.6).
     pub fn from_current_process() -> Result<Self, SandboxError> {
-        // Best effort: CreateProcessAsUserW needs SeIncreaseQuotaPrivilege
-        // (and SeAssignPrimaryTokenPrivilege unless its restricted-token
-        // exemption applies). Both are held-but-disabled in a default
-        // elevated admin token; enabling them here is harmless where the
-        // spawn needs neither, and the probe verifies the combined path
-        // end-to-end regardless. Failures are ignored on purpose — a
-        // caller without these privileges (standard user) relies on the
-        // documented exemption instead.
-        enable_privileges_best_effort(&[
-            windows_sys::Win32::Security::SE_INCREASE_QUOTA_NAME,
-            windows_sys::Win32::Security::SE_ASSIGNPRIMARYTOKEN_NAME,
-        ]);
-
-        // SAFETY: standard token query/duplicate protocol; every handle is
-        // closed on all error paths and the final handle is owned by the
+        // SAFETY: standard token query/filter protocol; the source handle
+        // is closed on all paths and the filtered handle is owned by the
         // returned struct (closed in Drop).
         unsafe {
             let mut current: HANDLE = std::ptr::null_mut();
             let rc = OpenProcessToken(
                 GetCurrentProcess(),
-                TOKEN_QUERY | TOKEN_DUPLICATE,
+                TOKEN_QUERY
+                    | TOKEN_DUPLICATE
+                    | TOKEN_ASSIGN_PRIMARY
+                    | TOKEN_ADJUST_DEFAULT
+                    | TOKEN_ADJUST_SESSIONID,
                 &mut current,
             );
             if rc == 0 {
@@ -84,26 +97,9 @@ impl RestrictedToken {
             // from it).
             let restricting = RestrictingSids::from_token(current)?;
 
-            let mut duplicated: HANDLE = std::ptr::null_mut();
-            let rc = DuplicateTokenEx(
-                current,
-                TOKEN_QUERY | TOKEN_DUPLICATE,
-                std::ptr::null_mut(),
-                SecurityAnonymous,
-                TokenPrimary,
-                &mut duplicated,
-            );
-            CloseHandle(current);
-            if rc == 0 {
-                return Err(SandboxError::Isolation(format!(
-                    "DuplicateTokenEx failed: {}",
-                    last_error()
-                )));
-            }
-
             let mut restricted: HANDLE = std::ptr::null_mut();
             let rc = CreateRestrictedToken(
-                duplicated,
+                current,
                 DISABLE_MAX_PRIVILEGE,
                 0,
                 std::ptr::null(),
@@ -113,40 +109,14 @@ impl RestrictedToken {
                 restricting.attrs.as_ptr(),
                 &mut restricted,
             );
-            CloseHandle(duplicated);
+            CloseHandle(current);
             if rc == 0 {
                 return Err(SandboxError::Isolation(format!(
                     "CreateRestrictedToken failed: {}",
                     last_error()
                 )));
             }
-
-            // CreateRestrictedToken's output handle access mask is
-            // underspecified (observed to mirror the *source* handle,
-            // which lacks TOKEN_ASSIGN_PRIMARY). CreateProcessAsUserW
-            // checks TOKEN_ASSIGN_PRIMARY on the token handle and fails
-            // with ERROR_ACCESS_DENIED (5) without it, so re-duplicate
-            // with the exact mask the spawn path needs instead of relying
-            // on undocumented inheritance.
-            let mut spawn_ready: HANDLE = std::ptr::null_mut();
-            let rc = DuplicateTokenEx(
-                restricted,
-                TOKEN_ASSIGN_PRIMARY | TOKEN_DUPLICATE | TOKEN_QUERY,
-                std::ptr::null_mut(),
-                SecurityAnonymous,
-                TokenPrimary,
-                &mut spawn_ready,
-            );
-            CloseHandle(restricted);
-            if rc == 0 {
-                return Err(SandboxError::Isolation(format!(
-                    "DuplicateTokenEx(spawn-ready) failed: {}",
-                    last_error()
-                )));
-            }
-            Ok(Self {
-                handle: spawn_ready,
-            })
+            Ok(Self { handle: restricted })
         }
     }
 
@@ -421,50 +391,6 @@ impl Drop for RestrictedToken {
 pub fn last_error() -> u32 {
     // SAFETY: GetLastError is thread-local and always safe.
     unsafe { windows_sys::Win32::Foundation::GetLastError() }
-}
-
-/// Best-effort enable of `privileges` on the current process token.
-/// Privileges the token does not hold are silently skipped (the caller
-/// must not depend on the outcome — verification happens at spawn time).
-fn enable_privileges_best_effort(privileges: &[windows_sys::core::PCWSTR]) {
-    use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::Security::{
-        AdjustTokenPrivileges, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, SE_PRIVILEGE_ENABLED,
-        TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
-    };
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
-
-    // SAFETY: documented AdjustTokenPrivileges protocol; the token handle
-    // is closed on all paths and every failure is deliberately ignored.
-    unsafe {
-        let mut token: HANDLE = std::ptr::null_mut();
-        if OpenProcessToken(
-            GetCurrentProcess(),
-            TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
-            &mut token,
-        ) == 0
-        {
-            return;
-        }
-        for &name in privileges {
-            let mut luid = std::mem::zeroed();
-            if LookupPrivilegeValueW(std::ptr::null(), name, &mut luid) == 0 {
-                continue;
-            }
-            let tp = TOKEN_PRIVILEGES {
-                PrivilegeCount: 1,
-                Privileges: [LUID_AND_ATTRIBUTES {
-                    Luid: luid,
-                    Attributes: SE_PRIVILEGE_ENABLED,
-                }],
-            };
-            // ERROR_NOT_ALL_ASSIGNED (privilege not held) is fine — the
-            // restricted-token exemption may make it unnecessary.
-            let _ =
-                AdjustTokenPrivileges(token, 0, &tp, 0, std::ptr::null_mut(), std::ptr::null_mut());
-        }
-        CloseHandle(token);
-    }
 }
 
 #[cfg(test)]
