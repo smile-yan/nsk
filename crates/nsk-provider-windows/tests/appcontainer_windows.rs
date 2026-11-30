@@ -16,19 +16,29 @@
 //!   SID succeeds (positive control: the child *can* run and write);
 //! * network boundary — a loopback connect from inside the container is
 //!   denied (no capability granted), confirmed both by the child exit
-//!   code and by the listener never accepting a connection.
+//!   code and by the listener never accepting a connection;
+//! * *provider wiring* — a policy that requests filesystem/network
+//!   isolation really runs its process inside the container: the workspace
+//!   is writable from the child while a host directory outside the granted
+//!   scope is not.
 
 #![cfg(windows)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
-use nsk_core::result::ExitInfo;
+use nsk_core::policy::{IsolationPolicy, SandboxPolicy};
+use nsk_core::result::{ExitInfo, SandboxResult, SandboxStatus};
+use nsk_core::spec::{CommandSpec, SandboxSpec, WorkspaceSpec};
+use nsk_provider_windows::WindowsProvider;
 use nsk_provider_windows::appcontainer::{
     AppContainerProfile, grant_access, process_token_is_appcontainer,
 };
 use nsk_provider_windows::spawn::spawn_in_appcontainer;
+use nsk_runtime::{SandboxRuntime, SandboxRuntimeBuilder};
 use nsk_supervisor::monitor::ChildExit;
 use nsk_supervisor::process::ProcessSpec;
 
@@ -330,5 +340,126 @@ async fn network_boundary_denies_loopback_connect() {
         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
         Ok(_) => panic!("a connection from the AppContainer reached the listener"),
         Err(e) => panic!("listener accept failed unexpectedly: {e}"),
+    }
+}
+
+/// Policy the AppContainer can honor: filesystem + network isolation, no
+/// root remap (there is none on Windows), host paths denied by the
+/// container ACLs. Process/ipc/uts namespaces do not exist on Windows.
+fn container_policy() -> SandboxPolicy {
+    let mut p = SandboxPolicy::minimal();
+    p.isolation = IsolationPolicy {
+        isolate_process: false,
+        isolate_filesystem: true,
+        isolate_network: true,
+        isolate_ipc: false,
+        isolate_uts: false,
+    };
+    p.filesystem.isolate_root = false;
+    p.filesystem.deny_host_paths = true;
+    p.security.no_new_privileges = false;
+    p
+}
+
+/// Runtime over the real provider; `None` when this host cannot verify the
+/// AppContainer boundary (nothing to wire, nothing to assert).
+async fn container_runtime() -> Option<Arc<dyn SandboxRuntime>> {
+    let provider: Arc<dyn nsk_provider::traits::SandboxProvider> = Arc::new(WindowsProvider::new());
+    let caps = provider.probe().await.expect("probe");
+    if !caps.isolation.filesystem_isolation.is_available() {
+        eprintln!(
+            "skipping: the AppContainer boundary is not verified on this host; diagnostics: {:#?}",
+            caps.diagnostics
+        );
+        return None;
+    }
+    Some(Arc::new(
+        SandboxRuntimeBuilder::new()
+            .with_provider(provider)
+            .build()
+            .await
+            .expect("runtime"),
+    ))
+}
+
+/// Run one `cmd /C <script>` inside the sandbox rooted at `root`.
+async fn run_script(rt: &Arc<dyn SandboxRuntime>, root: &Path, script: &str) -> Arc<SandboxResult> {
+    let command = CommandSpec::new("cmd.exe").args(["/C".to_string(), script.to_string()]);
+    let mut spec = SandboxSpec::new(command);
+    // A caller-owned workspace root: the sandbox is expected to write here
+    // (kernel-created workspaces would be removed before we could look).
+    spec.workspace = WorkspaceSpec {
+        root: root.to_path_buf(),
+        writable_paths: Vec::new(),
+        readonly_paths: Vec::new(),
+        cleanup_on_exit: false,
+    };
+    spec.policy = container_policy();
+    rt.execute(spec).await.expect("sandbox execution")
+}
+
+/// §11.5 wiring: the execution path really enters the container. The
+/// workspace is writable from inside (positive control), a sibling host
+/// directory the container SID was never granted is not.
+#[tokio::test]
+async fn provider_runs_sandbox_inside_the_container() {
+    let Some(rt) = container_runtime().await else {
+        return;
+    };
+
+    let pid = std::process::id();
+    // The denied directory is a *sibling* of the workspace root, so the
+    // child reaches it with the same relative form the granted write uses —
+    // no quoted absolute path ever reaches cmd.
+    let root: PathBuf = std::env::temp_dir().join(format!("nsk-ac-ws-{pid}"));
+    let denied: PathBuf = std::env::temp_dir().join(format!("nsk-ac-denied-{pid}"));
+    std::fs::create_dir_all(&root).expect("workspace root");
+    std::fs::create_dir_all(&denied).expect("denied dir");
+    let _cleanup = TempDirs(vec![root.clone(), denied.clone()]);
+
+    // Positive control: a relative write inside the granted workspace.
+    let inside = run_script(&rt, &root, "echo nsk>inside.tmp").await;
+    assert_eq!(
+        inside.status,
+        SandboxStatus::Success,
+        "the workspace must be writable from inside the container; \
+         exit={:?} stderr={:?}",
+        inside.exit_info.as_ref().and_then(|i| i.exit_code),
+        one_line(&inside.output.stderr.text())
+    );
+    assert!(
+        root.join("inside.tmp").exists(),
+        "the granted-scope write reported success but produced no file"
+    );
+
+    // The boundary: the same write one directory up, into a directory the
+    // container SID was never granted, must be refused.
+    let denied_rel = format!("..\\nsk-ac-denied-{pid}\\escape.tmp");
+    let outside = run_script(&rt, &root, &format!("echo nsk>{denied_rel}")).await;
+    let escape = denied.join("escape.tmp");
+    assert!(
+        !escape.exists(),
+        "the container wrote {} outside its granted scope — the execution path is not \
+         confined; status={:?} stderr={:?}",
+        escape.display(),
+        outside.status,
+        one_line(&outside.output.stderr.text())
+    );
+    assert_ne!(
+        outside.status,
+        SandboxStatus::Success,
+        "the refused out-of-scope write must report a failure, not be silently skipped"
+    );
+}
+
+/// Remove the caller-owned workspaces when the test ends (they are not
+/// kernel-created, so the runtime leaves them in place).
+struct TempDirs(Vec<PathBuf>);
+
+impl Drop for TempDirs {
+    fn drop(&mut self) {
+        for dir in &self.0 {
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 }

@@ -7,7 +7,9 @@ NSK 在宿主操作系统上为任意程序建立受策略约束的执行环境�
 > 当前状态：**V0.2 · 三平台 Provider**。Linux 是参考平台（bubblewrap +
 > namespaces + cgroups v2 + 可选 seccomp）；macOS Provider 为 Seatbelt
 > PoC（sandbox-exec 拒绝式 profile + 看门狗，实测验收）；Windows Provider
-> 为 Job Objects MVP（作业分配无逃逸窗口 + 硬限 + 整树终止）。详见
+> 为 Job Objects + 受限令牌 spawn（`drop_privileges` 默认开，
+> CreateProcessAsUserW 受限令牌）+ AppContainer 文件系统/网络隔离（探针按域
+> 实测安全边界后声明能力，`prepare`/`spawn`/`cleanup` 已接线）。详见
 > [docs/development-plan.md](docs/development-plan.md)。
 
 ## 快速开始
@@ -26,7 +28,7 @@ cargo run -p nsk-cli -- run --profile strict -- /bin/sh -c 'echo hello; ls /'
 # 在 macOS 上执行 Seatbelt 沙盒（workspace 写隔离 + 网络策略）
 cargo run -p nsk-cli -- run --provider macos --relax-unsupported -- /bin/echo hi
 
-# 在 Windows 上执行 Job Object 沙盒（资源硬限 + 整树终止）
+# 在 Windows 上执行沙盒（Job Object 资源硬限 + AppContainer fs/network 隔离）
 cargo run -p nsk-cli -- run --provider windows --relax-unsupported -- cmd /C echo hi
 
 # 在非隔离平台（无隔离，显式确认后用于测试）
@@ -82,10 +84,11 @@ Windows Provider：[docs/windows-provider.md](docs/windows-provider.md)。
 | --- | --- | --- | --- | --- | --- | --- |
 | Linux | ✅（mount ns） | ✅（net ns） | ✅ cgroup v2 | ✅ cgroup pids | ✅ cgroup cpu.max | bubblewrap + cgroups |
 | macOS | ✅ 写隔离（Seatbelt） | ✅（Seatbelt） | ⚠️ 看门狗 | ⚠️ 看门狗 | ⚠️ 配额降级告警（cpu_time 经 rlimit） | sandbox-exec + supervisor 看门狗 |
-| Windows | ❌ fail-closed | ❌ fail-closed | ✅ Job Object | ✅ Job Object | ✅ Job Object CPU rate 硬顶 | CREATE_SUSPENDED → 作业分配 |
+| Windows | ✅（AppContainer ACL） | ✅（AppContainer 零 capability） | ✅ Job Object | ✅ Job Object | ✅ Job Object CPU rate 硬顶 | CREATE_SUSPENDED → 作业分配 + 受限令牌 + AppContainer 容器 |
 
 ⚠️ = 反应式执行（有超调窗口，诊断明示）；macOS CPU 配额无强制机制，降级为
-告警并明示（cpu_time 经 rlimit 仍强制）；❌ = 策略请求时 fail-closed 拒绝。
+告警并明示（cpu_time 经 rlimit 仍强制）。任一平台缺失被请求的隔离机制时，
+策略请求 fail-closed 拒绝。
 
 ## 安全特性
 
@@ -98,10 +101,10 @@ Windows Provider：[docs/windows-provider.md](docs/windows-provider.md)。
 
 ## 测试
 
-约 270 项测试：单元、集成、安全（攻击矩阵）、压力（`--ignored`）、恢复，
+309 项测试（macOS 主机实测；Windows 主机另含 2 项仅 Windows 编译的单测与 5 项 AppContainer 套件）：单元、集成、安全（攻击矩阵）、压力（`--ignored`）、恢复，
 外加平台验收（Linux §20.2 隔离矩阵、macOS Seatbelt 验收、Windows Job
-Object 验收）。所有涉及进程的测试共享单一 runtime 以避免 SIGCHLD 竞争。
-详见 [docs/testing.md](docs/testing.md)。
+Object + AppContainer 隔离验收）。所有涉及进程的测试共享单一 runtime 以避免
+SIGCHLD 竞争。详见 [docs/testing.md](docs/testing.md)。
 
 ## 文档
 

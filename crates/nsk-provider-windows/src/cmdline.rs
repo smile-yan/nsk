@@ -15,6 +15,52 @@
 //! terminated by an extra `\0`, sorted case-insensitively by key (the
 //! Win32 contract for `lpEnvironment`).
 
+/// Minimal environment for sandbox / probe / test children spawned through
+/// this crate. Two Win32 contract details force this exact set:
+///
+/// * `CreateProcess*` rejects a custom environment block without
+///   `SystemRoot` (`ERROR_ENVVAR_NOT_FOUND`, 203);
+/// * AppContainer creation (`PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES`)
+///   expands `LOCALAPPDATA`/`USERPROFILE` **from the child's block** to
+///   build the container's private storage paths — a block without them
+///   fails with 203 as well (Windows rewrites the values into the
+///   container's `Packages\…\AC` folders for the child).
+///
+/// Values come from the host environment (never the whole host env, §5.4)
+/// with documented fallbacks, so the same block is also usable as the base
+/// for a sandboxed child — providers override `TEMP`/`TMP` and the
+/// caller-supplied variables on top.
+pub fn minimal_child_env() -> Vec<(String, String)> {
+    let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
+    let host = |key: &str, fallback: String| std::env::var(key).unwrap_or(fallback);
+    let user_profile = host("USERPROFILE", "C:\\Users\\Default".into());
+    let local_app_data = host("LOCALAPPDATA", format!("{user_profile}\\AppData\\Local"));
+    let app_data = host("APPDATA", format!("{user_profile}\\AppData\\Roaming"));
+    let temp = host("TEMP", format!("{user_profile}\\AppData\\Local\\Temp"));
+    vec![
+        ("SystemRoot".into(), system_root.clone()),
+        ("windir".into(), system_root.clone()),
+        ("SystemDrive".into(), host("SystemDrive", "C:".into())),
+        (
+            "PATH".into(),
+            format!("{system_root}\\System32;{system_root}"),
+        ),
+        (
+            "COMSPEC".into(),
+            format!("{system_root}\\system32\\cmd.exe"),
+        ),
+        (
+            "PATHEXT".into(),
+            host("PATHEXT", ".COM;.EXE;.BAT;.CMD".into()),
+        ),
+        ("USERPROFILE".into(), user_profile),
+        ("LOCALAPPDATA".into(), local_app_data),
+        ("APPDATA".into(), app_data),
+        ("TMP".into(), temp.clone()),
+        ("TEMP".into(), temp),
+    ]
+}
+
 /// Characters that force an argument into quotes (space, tab).
 const WS: [u16; 2] = [0x20, 0x09];
 const QUOTE: u16 = 0x22;

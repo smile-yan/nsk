@@ -8,14 +8,16 @@
 //!   token, verify no privileges remain enabled, and spawn a trivial child
 //!   with it through the real `CreateProcessAsUserW` path (§11.4),
 //! * **AppContainer** — detection facts plus functional security
-//!   verification of the isolation boundary (profile creation + container
-//!   spawn + out-of-scope write denial, see [`crate::appcontainer`]);
-//!   the fs/network isolation capability fields stay `Unsupported` until
-//!   the verified boundary is wired into policy enforcement.
+//!   verification of **both** isolation domains (§11.5, see
+//!   [`crate::appcontainer`]): filesystem isolation is claimed only when a
+//!   granted-scope write succeeds and an out-of-scope write is denied;
+//!   network isolation only when a connect from inside the container is
+//!   denied. Each domain is claimed independently, and only for what the
+//!   verification actually proved (§2.6).
 //!
 //! Everything Windows does not provide for this MVP (namespaces, rlimits,
-//! cgroups, filesystem/network isolation *policy enforcement*) is reported
-//! as `Unsupported` — never claimed, never silently degraded (§2.4, §2.6).
+//! cgroups) is reported as `Unsupported` — never claimed, never silently
+//! degraded (§2.4, §2.6).
 
 #[cfg(windows)]
 use nsk_core::capability::ToolInfo;
@@ -138,13 +140,13 @@ async fn probe_capabilities_windows() -> PlatformCapabilities {
     };
 
     // AppContainer (§11.5): detection facts plus *functional security
-    // verification* — create a throwaway profile, spawn a suspended child
-    // inside the container, require its token to be an AppContainer token
-    // and an out-of-scope file write to be denied. The isolation
-    // capability fields below stay `Unsupported` either way: §11.5 forbids
-    // claiming an unverified boundary, and wiring the verified boundary
-    // into fs/network policy enforcement is a separate follow-up — an
-    // unwired boundary is not claimable either (fail-closed, §2.4).
+    // verification* of both isolation domains — create a throwaway profile,
+    // spawn suspended container children, require the child token to be an
+    // AppContainer token, an out-of-scope file write to be denied (with a
+    // granted-scope positive control) and a loopback connect to be refused.
+    // Each domain is claimed only when its own verification passed: §11.5
+    // forbids claiming an unverified boundary and §2.4 forbids claiming an
+    // unwired one (the execution path below honors exactly these fields).
     match crate::appcontainer::detect() {
         Ok(facts) => {
             diagnostics.push(Diagnostic::info(
@@ -162,23 +164,44 @@ async fn probe_capabilities_windows() -> PlatformCapabilities {
             ));
         }
     }
-    match crate::appcontainer::verify_appcontainer_spawn().await {
-        Ok(()) => {
-            diagnostics.push(Diagnostic::info(
-                codes::CAPABILITY_VERIFIED,
-                "AppContainer security verification passed (§11.5): profile creation + \
-                 container spawn verified; child token confirmed AppContainer and \
-                 out-of-scope file write denied. fs/network isolation policy wiring \
-                 remains a follow-up, so isolation fields stay Unsupported",
-            ));
-        }
-        Err(e) => {
-            diagnostics.push(Diagnostic::warning(
-                codes::CAPABILITY_UNVERIFIED,
-                format!("AppContainer security verification failed: {e}"),
-            ));
-        }
-    }
+    let boundary = crate::appcontainer::verify_appcontainer_boundary().await;
+    let filesystem_isolation = if boundary.filesystem_verified() {
+        diagnostics.push(Diagnostic::info(
+            codes::CAPABILITY_VERIFIED,
+            "AppContainer filesystem boundary verified (§11.5): profile creation + container \
+             spawn verified; child token confirmed AppContainer, granted-scope write allowed \
+             and out-of-scope write denied",
+        ));
+        CapabilityStatus::Available
+    } else {
+        diagnostics.push(Diagnostic::warning(
+            codes::CAPABILITY_UNVERIFIED,
+            format!(
+                "AppContainer filesystem boundary verification failed: {}; filesystem \
+                 isolation stays Unsupported (fail-closed, §2.4)",
+                boundary.filesystem.as_deref().unwrap_or("unknown reason")
+            ),
+        ));
+        CapabilityStatus::Unsupported
+    };
+    let network_isolation = if boundary.network_verified() {
+        diagnostics.push(Diagnostic::info(
+            codes::CAPABILITY_VERIFIED,
+            "AppContainer network boundary verified (§11.5): loopback connect from inside the \
+             container denied (curl could not connect, listener saw no connection)",
+        ));
+        CapabilityStatus::Available
+    } else {
+        diagnostics.push(Diagnostic::warning(
+            codes::CAPABILITY_UNVERIFIED,
+            format!(
+                "AppContainer network boundary verification failed: {}; network isolation \
+                 stays Unsupported (fail-closed, §2.4)",
+                boundary.network.as_deref().unwrap_or("unknown reason")
+            ),
+        ));
+        CapabilityStatus::Unsupported
+    };
 
     PlatformCapabilities {
         platform: Platform::Windows,
@@ -189,12 +212,13 @@ async fn probe_capabilities_windows() -> PlatformCapabilities {
             network_namespace: CapabilityStatus::Unsupported,
             ipc_namespace: CapabilityStatus::Unsupported,
             uts_namespace: CapabilityStatus::Unsupported,
-            // Job Objects isolate process *sets and resources*, not
-            // filesystem or network access (§11.3) — honestly Unsupported.
-            filesystem_isolation: CapabilityStatus::Unsupported,
-            network_isolation: CapabilityStatus::Unsupported,
+            // Filesystem/network isolation come from the AppContainer
+            // boundary (per-path ACL grants, zero network capabilities), not
+            // from Job Objects (§11.3/§11.5).
+            filesystem_isolation,
+            network_isolation,
             launcher: ToolInfo {
-                name: "none (native Job Object)".into(),
+                name: "native (Job Objects + AppContainer)".into(),
                 status: job_objects,
                 ..Default::default()
             },
@@ -278,7 +302,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn on_host_probe_verifies_job_objects() {
+    async fn on_host_probe_verifies_job_objects_and_isolation() {
         if !cfg!(windows) {
             return;
         }
@@ -289,14 +313,20 @@ mod tests {
             caps.resources.process_tree_kill,
             CapabilityStatus::Available
         );
-        // Job Objects are NOT filesystem/network isolation (§11.3).
+        // §11.5: fs/network isolation are claimed only for the domains whose
+        // real security verification passed. Both must pass on a healthy
+        // Windows host — a failure here means the boundary is not enforced.
         assert_eq!(
             caps.isolation.filesystem_isolation,
-            CapabilityStatus::Unsupported
+            CapabilityStatus::Available,
+            "diagnostics: {:#?}",
+            caps.diagnostics
         );
         assert_eq!(
             caps.isolation.network_isolation,
-            CapabilityStatus::Unsupported
+            CapabilityStatus::Available,
+            "diagnostics: {:#?}",
+            caps.diagnostics
         );
         assert!(
             caps.diagnostics

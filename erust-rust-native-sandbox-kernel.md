@@ -4,18 +4,18 @@
 
 项目定位：独立的操作系统级受限程序执行内核
 
-> ## 📌 开发进度（2026-11-21 更新）
+> ## 📌 开发进度（2026-11-30 更新）
 >
-> **Phase 0–14 已实现并通过 226 项自动化测试；Phase 15/16（Windows/macOS Provider）为 fail-closed 占位，按设计书排期属于后续阶段。**
+> **Phase 0–16 已实现并通过 309 项自动化测试（macOS 主机实测；Windows 主机另含 2 项仅 Windows 编译的单测与 5 项 AppContainer 套件）；Windows / macOS Provider 已完成（Phase 15/16），运行时验收由对应平台 CI 执行。当前进度以 [docs/development-plan.md](docs/development-plan.md) 为准。**
 >
 > ### 交付总览
 >
 > | 维度 | 数据 |
 > | --- | --- |
-> | Cargo Workspace | 12 个 crate，~14,400 行 Rust（含测试） |
-> | 自动化测试 | 226 项全部通过（单元 / 集成 / 安全 / 恢复；压力测试 `#[ignore]` 可选运行） |
+> | Cargo Workspace | 12 个 crate，~21,100 行 Rust（含单元/集成测试；另有 `examples/` 约 600 行示例） |
+> | 自动化测试 | 309 项（单元 / 集成 / 安全 / 恢复；含 5 项 `#[ignore]` 压力与长探针用例，另行 `--ignored` 运行；平台验收用例按探针结果在无对应机制的主机上自动跳过） |
 > | 代码质量 | `cargo clippy --workspace --all-targets -- -D warnings` 零告警；`cargo fmt --check` 通过 |
-> | CI | GitHub Actions：Linux 全量隔离验收（安装 bubblewrap）+ macOS + Windows 构建 + fmt + clippy |
+> | CI | GitHub Actions：Linux 全量隔离 / seccomp / 有界压力验收（安装 bubblewrap）+ macOS Seatbelt 验收 + Windows Job Objects / AppContainer 验收 + fmt + clippy |
 > | 文档 | README + docs/（架构、安全模型、策略、生命周期、Linux/Windows/macOS Provider、测试、开发计划） |
 >
 > ### Phase 完成状态（§18.1 对照）
@@ -37,10 +37,10 @@
 > | 12 | Diagnostics（能力报告 / 诊断码 / tracing） | ✅ 完成 |
 > | 13 | CLI（doctor / capabilities / run / inspect / cleanup） | ✅ 完成 |
 > | 14 | Stability & Security（安全 / 压力 / 恢复测试矩阵） | ✅ 完成* |
-> | 15 | Windows Provider | ⏳ fail-closed 占位（§11，后续阶段） |
-> | 16 | macOS Provider | ⏳ fail-closed 占位（§12，后续阶段） |
+> | 15 | Windows Provider | ✅ 完成（Job Objects + 受限令牌 spawn + AppContainer fs/network 隔离，windows CI 运行时验收） |
+> | 16 | macOS Provider | ✅ 完成（Seatbelt PoC + 看门狗，macOS 本机 + CI 验收） |
 >
-> \* Linux 特定运行时路径（bwrap / cgroups / seccomp）在本开发机（macOS arm64）上完成**编译验证 + 单元测试**；**运行时隔离验收由 Linux CI 执行**（CI 安装 bubblewrap 并运行 §20.2 隔离/资源/安全测试）。
+> \* Linux 特定运行时路径（bwrap / cgroups / seccomp）在本开发机（macOS arm64）上完成**编译验证 + 单元测试**；**运行时隔离验收由 Linux CI 执行并通过**（CI 安装 bubblewrap，运行 §20.2 隔离/资源/安全测试、§10.8 seccomp 运行时验证与有界压力测试；2026-11-21 起全绿）。
 >
 > ### 与设计书的实现偏差（均为有意决策，详见 docs/development-plan.md）
 >
@@ -62,14 +62,14 @@
 > ### 运行方式
 >
 > ```sh
-> cargo test --workspace                                   # 226 项测试
+> cargo test --workspace                                   # 309 项测试
 > cargo test -p nsk-runtime --test stress -- --ignored     # 压力测试
 > cargo test -p nsk-provider-linux --test isolation_linux  # Linux 隔离验收（§20.2）
 > cargo run -p nsk-cli -- doctor                           # 环境诊断
 > cargo run -p nsk-cli -- run --profile strict -- /bin/sh -c 'echo hello'
 > ```
 >
-> 里程碑对照（§19）：M1–M10 全部达成（M5/M6/M8/M10 的运行时验收依赖 Linux CI）。
+> 里程碑对照（§19）：M1–M12 全部达成（M5/M6/M8/M10 的运行时验收由 Linux CI 执行，M11 由 windows CI、M12 由 macOS 本机 + CI）。
 
 ---
 

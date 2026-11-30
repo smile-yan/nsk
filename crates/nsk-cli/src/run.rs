@@ -149,7 +149,11 @@ pub fn relax_unsupported_domains(
     };
 
     relax(
-        iso.pid_namespace.is_available() || caps.resources.job_objects.is_available(),
+        // The resolver matches the process domain against `pid_namespace`
+        // (Job Objects contain a process *set* but do not isolate process
+        // visibility), so the CLI must use the same criterion — otherwise
+        // every Windows run is refused for a domain it cannot provide.
+        iso.pid_namespace.is_available(),
         "process",
         spec,
     );
@@ -291,5 +295,77 @@ mod tests {
         let runtime = build_runtime(provider).await.unwrap();
         let code = run(runtime, spec, false).await.unwrap();
         assert_eq!(code, 0);
+    }
+
+    /// `--relax-unsupported` must produce a policy the resolver accepts.
+    /// On a Windows-shaped snapshot Job Objects are available but there is
+    /// no PID namespace, so the process domain has to be dropped — exactly
+    /// what the resolver would otherwise refuse.
+    #[test]
+    fn relax_drops_domains_the_resolver_cannot_match() {
+        use nsk_core::capability::{
+            CapabilityStatus, CgroupControllers, IsolationCapabilities, Platform,
+            PlatformCapabilities, ResourceCapabilities, SecurityCapabilities, ToolInfo,
+        };
+        let a = CapabilityStatus::Available;
+        let u = CapabilityStatus::Unsupported;
+        let caps = PlatformCapabilities {
+            platform: Platform::Windows,
+            isolation: IsolationCapabilities {
+                filesystem_isolation: a,
+                network_isolation: a,
+                launcher: ToolInfo {
+                    status: a,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            resources: ResourceCapabilities {
+                cgroup_v2: u,
+                controllers: CgroupControllers::unsupported(),
+                rlimits: u,
+                rlimit_address_space: u,
+                rlimit_processes: u,
+                job_objects: a,
+                memory_watchdog: u,
+                process_watchdog: u,
+                process_tree_kill: a,
+                disk_quota: u,
+            },
+            security: SecurityCapabilities {
+                seccomp: u,
+                no_new_privileges: u,
+                privilege_dropping: a,
+            },
+            diagnostics: Vec::new(),
+        };
+        let mut spec = build_spec(
+            "C:\\Windows\\System32\\cmd.exe".into(),
+            vec![],
+            "minimal",
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+            vec![],
+        )
+        .unwrap();
+        let dropped = relax_unsupported_domains(&mut spec, &caps);
+        assert!(dropped.contains(&"process".to_string()), "{dropped:?}");
+        assert!(dropped.contains(&"ipc".to_string()), "{dropped:?}");
+        assert!(dropped.contains(&"uts".to_string()), "{dropped:?}");
+        // The verified domains stay requested — they are really provided.
+        assert!(spec.policy.isolation.isolate_filesystem);
+        assert!(spec.policy.isolation.isolate_network);
+        assert!(!spec.policy.isolation.isolate_process);
+        // And the relaxed spec resolves, which is the point of the flag.
+        let eff = nsk_policy::effective::resolve(&spec, &caps).expect("relaxed spec must resolve");
+        assert_eq!(
+            eff.applied.isolation.filesystem,
+            CapabilityStatus::Available
+        );
+        assert_eq!(eff.applied.isolation.network, CapabilityStatus::Available);
     }
 }

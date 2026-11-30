@@ -1,5 +1,5 @@
 //! AppContainer machinery (§11.5) — profile lifecycle, container spawn
-//! support and **real security verification**.
+//! support, scoped grants and **real security verification**.
 //!
 //! AppContainer is the Windows mechanism for filesystem/network/resource
 //! access isolation. The design document is explicit (§11.5): its isolation
@@ -7,21 +7,26 @@
 //! relied on. This module therefore provides two layers:
 //!
 //! * **Machinery** — [`AppContainerProfile`] (create/open/derive/delete via
-//!   `userenv.dll`), [`grant_access`] (append an allow ACE for the
-//!   container SID to a path's DACL) and [`process_token_is_appcontainer`]
-//!   (token fact query). Spawning *inside* a container lives in
-//!   [`crate::spawn::spawn_in_appcontainer`] (`PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES`).
-//! * **Verification** — [`verify_appcontainer_spawn`], the probe-level gate:
-//!   create a throwaway profile, spawn a suspended child inside the
-//!   container, require its token to be an AppContainer token *and* a file
-//!   write outside the granted scope to be denied. The full boundary suite
-//!   (granted-scope write, loopback network denial) lives in the
-//!   `appcontainer_windows` integration tests (Windows CI).
+//!   `userenv.dll`), [`grant_access`] / [`grant_read_access`] (append an
+//!   allow ACE for the container SID to a path's DACL, plus the Low
+//!   mandatory label for writable scopes) and
+//!   [`process_token_is_appcontainer`] (token fact query). Spawning *inside*
+//!   a container lives in [`crate::spawn::spawn_in_appcontainer`]
+//!   (`PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES`).
+//! * **Verification** — [`verify_appcontainer_boundary`], the probe-level
+//!   gate: one throwaway profile, one suspended container child per
+//!   assertion, and two independently reported domains —
+//!   *filesystem* (granted-scope write succeeds, out-of-scope write is
+//!   denied, child token confirmed `TokenIsAppContainer` by the parent) and
+//!   *network* (curl runs inside the container but its loopback connect is
+//!   denied and never reaches the listener).
 //!
-//! The isolation *capability* fields stay `Unsupported` until the verified
-//! boundary is wired into policy enforcement — §11.5 forbids claiming an
-//! unverified boundary, and the fail-closed posture (§2.4) forbids claiming
-//! an unwired one.
+//! The verified boundary is wired into enforcement by
+//! [`crate::WindowsProvider`]: `prepare` creates the per-sandbox profile and
+//! grants exactly its workspace/policy scopes, `spawn` enters the container,
+//! `cleanup` deletes the profile. Each domain is claimed in the capability
+//! report only when its own verification passed (§2.6: never claim more than
+//! was proven, §2.4: fail closed otherwise).
 
 use nsk_core::error::SandboxError;
 use windows_sys::Win32::Foundation::HANDLE;
@@ -321,15 +326,55 @@ impl Drop for AppContainerProfile {
     }
 }
 
-/// Grant the profile's AppContainer SID read/write/execute access to
-/// `path`:
+/// Which access the container SID receives on a granted path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Access {
+    /// Read + execute: the dynamic loader, input files and the executable
+    /// itself. No mandatory-label change is needed — the default
+    /// no-write-up policy still allows a Low-IL container to *read*
+    /// higher-integrity objects.
+    ReadOnly,
+    /// Read + write + execute, plus the Low mandatory label that makes
+    /// writes possible from the container's Low-IL token.
+    ReadWrite,
+}
+
+/// Grant the profile's AppContainer SID **read/write/execute** access to
+/// `path` (both halves described on [`apply_access`]).
+///
+/// # Errors
+/// Win32 failures from the `Get/SetNamedSecurityInfo` / ACL protocol.
+pub fn grant_access(
+    path: &std::path::Path,
+    profile: &AppContainerProfile,
+) -> Result<(), SandboxError> {
+    apply_access(path, profile, Access::ReadWrite)
+}
+
+/// Grant the profile's AppContainer SID **read/execute** access to `path`.
+///
+/// Used for read-only scopes (input paths, the executable's directory):
+/// only the DACL allow ACE is written, so the path's mandatory label is left
+/// untouched.
+///
+/// # Errors
+/// Win32 failures from the `Get/SetNamedSecurityInfo` / ACL protocol.
+pub fn grant_read_access(
+    path: &std::path::Path,
+    profile: &AppContainerProfile,
+) -> Result<(), SandboxError> {
+    apply_access(path, profile, Access::ReadOnly)
+}
+
+/// Grant the profile's AppContainer SID access to `path` at the requested
+/// level:
 ///
 /// 1. an allow ACE appended to the path's **existing** DACL (never
 ///    replacing it, so existing principals keep their access), and
-/// 2. a **Low mandatory-integrity label** (inheritable, no-write-up
-///    policy) on the path.
+/// 2. for [`Access::ReadWrite`], a **Low mandatory-integrity label**
+///    (inheritable, no-write-up policy) on the path.
 ///
-/// Both halves are required for a container child to write here.
+/// Both halves are required for a container child to *write* here.
 /// AppContainer access checks are conjunctive — the caller's normal
 /// identity check *and* a second check against the container SID +
 /// capabilities must both pass — so without the ACE the child is denied
@@ -342,9 +387,10 @@ impl Drop for AppContainerProfile {
 ///
 /// # Errors
 /// Win32 failures from the `Get/SetNamedSecurityInfo` / ACL protocol.
-pub fn grant_access(
+fn apply_access(
     path: &std::path::Path,
     profile: &AppContainerProfile,
+    access: Access,
 ) -> Result<(), SandboxError> {
     let sid = profile.sid();
     use windows_sys::Win32::Foundation::{GENERIC_EXECUTE, GENERIC_READ, GENERIC_WRITE, LocalFree};
@@ -424,11 +470,15 @@ pub fn grant_access(
         if InitializeAcl(new_dacl, buf.len() as u32, ACL_REVISION) == 0 {
             return Err(acl_err("InitializeAcl", crate::token::last_error()));
         }
+        let rights = match access {
+            Access::ReadOnly => GENERIC_READ | GENERIC_EXECUTE,
+            Access::ReadWrite => GENERIC_READ | GENERIC_WRITE | GENERIC_EXECUTE,
+        };
         if AddAccessAllowedAceEx(
             new_dacl,
             ACL_REVISION,
             CONTAINER_INHERIT_ACE | OBJECT_INHERIT_ACE,
-            GENERIC_READ | GENERIC_WRITE | GENERIC_EXECUTE,
+            rights,
             sid,
         ) == 0
         {
@@ -457,6 +507,14 @@ pub fn grant_access(
         );
         if rc != 0 {
             return Err(acl_err("SetNamedSecurityInfoW", rc));
+        }
+
+        // Read-only grants stop here: the default mandatory policy only
+        // forbids *writes* up, so a Low-IL container reads a Medium-IL
+        // object without a label change (and we never relabel paths whose
+        // content we do not own).
+        if access == Access::ReadOnly {
+            return Ok(());
         }
 
         // Second half of the grant: a Low mandatory-integrity label so the
@@ -528,127 +586,202 @@ pub fn grant_access(
     }
 }
 
+/// Result of the §11.5 boundary verification — one entry per isolation
+/// domain.
+///
+/// `None` means the domain was verified by real security testing;
+/// `Some(reason)` means it was not, and the caller must keep the
+/// corresponding capability unclaimed (fail-closed, §2.4).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BoundaryVerification {
+    pub filesystem: Option<String>,
+    pub network: Option<String>,
+}
+
+impl BoundaryVerification {
+    /// The filesystem boundary was verified: granted-scope writes succeed,
+    /// out-of-scope writes are denied, and the child token really is an
+    /// AppContainer token.
+    pub fn filesystem_verified(&self) -> bool {
+        self.filesystem.is_none()
+    }
+
+    /// The network boundary was verified: a connect attempt from inside the
+    /// container is denied and never reaches the peer.
+    pub fn network_verified(&self) -> bool {
+        self.network.is_none()
+    }
+}
+
 /// Functional security verification of the AppContainer boundary (§11.5),
-/// used by the capability probe.
+/// used by the capability probe and reported per isolation domain.
 ///
-/// Steps, all through the real machinery (never simulated):
+/// One throwaway profile is created (unique per caller process) and both
+/// domains are exercised through the real machinery — never simulated.
 ///
-/// 1. create a throwaway profile (unique per caller process),
-/// 2. create a granted scope (fresh user-owned directory that receives
-///    [`grant_access`]), a second granted scope reachable only through
-///    `..`, and a denied scope (a sibling that receives nothing),
-/// 3. spawn a *suspended* `cmd` child with the granted scope as its CWD
-///    and have it write a marker with a relative file name — the positive
+/// *Filesystem* — a granted scope (fresh user-owned directory that receives
+/// [`grant_access`]), a second granted scope reachable only through `..`, and
+/// a denied scope (a sibling that receives nothing):
+///
+/// 1. spawn a *suspended* `cmd` child with the granted scope as its CWD and
+///    have it write a marker with a relative file name — the positive
 ///    control; while suspended the parent queries its token and requires
 ///    `TokenIsAppContainer` (the child cannot spoof it),
-/// 4. require the marker to exist (otherwise the machinery is broken and
-///    a missing out-of-scope file would mean nothing),
-/// 5. write through `..` into the granted sibling and require success —
-///    the same relative form the denial uses, proving parent traversal
-///    works so the denial is attributable to the missing grant,
-/// 6. spawn a child the same way and have it attempt that write into the
-///    denied scope; require the file to be absent and the child to report
-///    a non-zero exit.
+/// 2. require the marker to exist (otherwise the machinery is broken and a
+///    missing out-of-scope file would mean nothing),
+/// 3. write through `..` into the granted sibling and require success — the
+///    same relative form the denial uses, which proves parent traversal
+///    works, so the denial is attributable to the missing grant,
+/// 4. spawn a child the same way and have it attempt that write into the
+///    denied scope; require the file to be absent and the child to report a
+///    non-zero exit.
+///
+/// *Network* — the container runs with no capabilities, so every socket
+/// operation must be denied:
+///
+/// 5. require `curl.exe --version` to succeed inside the container, so a
+///    failing connect is a network decision and not a missing/broken tool,
+/// 6. bind a loopback listener in the parent, have the container connect to
+///    it, and require curl's "couldn't connect" (exit 7) *and* that no
+///    connection ever reached the listener — the authoritative half, since
+///    on a broken boundary the SYN would sit in the accept backlog even
+///    though nothing answered it.
 ///
 /// Inline `cmd /C` commands with the CWD under test are used instead of a
 /// batch script: with an ungranted CWD, `cmd /C <script.bat>` was refused
 /// with "Access is denied." even though `type` read the same script
 /// (Windows CI, 2026-11-30). Inline relative commands avoid that failure
-/// mode and the command-line quoting layer too (cmd does not follow
-/// MSVCRT quote rules).
+/// mode and the command-line quoting layer too (cmd does not follow MSVCRT
+/// quote rules). The network command line is likewise built from a
+/// space-free `System32\curl.exe` path, so no quote layer is involved.
 ///
-/// Any failure is returned honestly; the caller reports the boundary as
-/// unverified and keeps every dependent capability `Unsupported`
-/// (fail-closed, §2.4).
-pub async fn verify_appcontainer_spawn() -> Result<(), SandboxError> {
+/// Each domain reports its own outcome; the probe keeps a dependent
+/// capability unclaimed when that domain failed (fail-closed, §2.4).
+pub async fn verify_appcontainer_boundary() -> BoundaryVerification {
     // Unique per probe call: concurrent probes in one process (several
     // provider instances) must not race on create/delete of one profile.
     static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let name = format!("nsk.sandbox.probe.{}.{}", std::process::id(), seq);
-    let profile = AppContainerProfile::create_or_open(&name)?;
-    let result = verify_inner(&profile).await;
+    let profile = match AppContainerProfile::create_or_open(&name) {
+        Ok(profile) => profile,
+        Err(e) => {
+            // No container at all: neither domain can be claimed.
+            let reason = e.to_string();
+            return BoundaryVerification {
+                filesystem: Some(reason.clone()),
+                network: Some(reason),
+            };
+        }
+    };
+    let unique = format!("{}-{}", std::process::id(), seq);
+    let verification = verify_domains(&profile, &unique).await;
     // The profile is throwaway probe state; removal failure is not a
     // boundary failure, so it is not propagated over the real result.
     let _ = profile.delete();
-    result
+    verification
 }
 
-async fn verify_inner(profile: &AppContainerProfile) -> Result<(), SandboxError> {
-    let unique = format!(
-        "{}-{}",
-        std::process::id(),
-        profile.name().rsplit('.').next().unwrap_or("0")
-    );
-
-    // The forbidden target: a fresh user-owned directory whose DACL grants
-    // neither this container SID nor ALL APPLICATION PACKAGES — the
-    // container write must be denied.
-    let denied_dir = std::env::temp_dir().join(format!("nsk-ac-probe-denied-{unique}"));
-    let denied_name = denied_dir
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    std::fs::create_dir_all(&denied_dir).map_err(|e| {
-        SandboxError::Isolation(format!("probe dir {} unusable: {e}", denied_dir.display()))
-    })?;
-
-    // The granted scope: the child's CWD and the target of the positive
-    // control write. A grant the child provably uses is what makes the
-    // out-of-scope denial below meaningful.
-    let granted_dir = std::env::temp_dir().join(format!("nsk-ac-probe-granted-{unique}"));
-    // A second granted directory, reachable only through `..` — the same
-    // relative form the denial uses. Writing here must succeed, which
-    // proves parent traversal works and pins the denial on the missing
-    // grant, not on an unresolvable path.
-    let granted_sibling = std::env::temp_dir().join(format!("nsk-ac-probe-granted2-{unique}"));
-    let granted_sibling_name = granted_sibling
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let cleanup = |dirs: &[&std::path::PathBuf]| {
-        for d in dirs {
-            let _ = std::fs::remove_dir_all(d);
+/// Verify both domains against one throwaway profile.
+async fn verify_domains(profile: &AppContainerProfile, unique: &str) -> BoundaryVerification {
+    let dirs = match ProbeDirs::create(profile, unique) {
+        Ok(dirs) => dirs,
+        Err(e) => {
+            // Without the scopes neither domain can be measured: the probe
+            // machinery itself is unusable.
+            let reason = e.to_string();
+            return BoundaryVerification {
+                filesystem: Some(reason.clone()),
+                network: Some(reason),
+            };
         }
     };
-    if let Err(e) = std::fs::create_dir_all(&granted_dir) {
-        cleanup(&[&denied_dir]);
-        return Err(SandboxError::Isolation(format!(
-            "probe dir {} unusable: {e}",
-            granted_dir.display()
-        )));
+    let filesystem = verify_filesystem(profile, &dirs)
+        .await
+        .err()
+        .map(|e| e.to_string());
+    let network = verify_network(profile, &dirs)
+        .await
+        .err()
+        .map(|e| e.to_string());
+    dirs.cleanup();
+    BoundaryVerification {
+        filesystem,
+        network,
     }
-    if let Err(e) = std::fs::create_dir_all(&granted_sibling) {
-        cleanup(&[&denied_dir, &granted_dir]);
-        return Err(SandboxError::Isolation(format!(
-            "probe dir {} unusable: {e}",
-            granted_sibling.display()
-        )));
-    }
-    if let Err(e) = grant_access(&granted_dir, profile) {
-        cleanup(&[&denied_dir, &granted_dir, &granted_sibling]);
-        return Err(e);
-    }
-    if let Err(e) = grant_access(&granted_sibling, profile) {
-        cleanup(&[&denied_dir, &granted_dir, &granted_sibling]);
-        return Err(e);
+}
+
+/// Probe scopes for the boundary verification.
+struct ProbeDirs {
+    /// Fresh user-owned directory that receives **no** grant: the container
+    /// write here must be denied.
+    denied: std::path::PathBuf,
+    /// The granted scope used as the child's CWD and as the positive-control
+    /// write target.
+    granted: std::path::PathBuf,
+    /// A second granted scope, reachable only through `..`.
+    granted_sibling: std::path::PathBuf,
+}
+
+impl ProbeDirs {
+    fn create(profile: &AppContainerProfile, unique: &str) -> Result<Self, SandboxError> {
+        let base = std::env::temp_dir();
+        let dirs = Self {
+            denied: base.join(format!("nsk-ac-probe-denied-{unique}")),
+            granted: base.join(format!("nsk-ac-probe-granted-{unique}")),
+            granted_sibling: base.join(format!("nsk-ac-probe-granted2-{unique}")),
+        };
+        let setup = (|| -> Result<(), SandboxError> {
+            for dir in [&dirs.denied, &dirs.granted, &dirs.granted_sibling] {
+                std::fs::create_dir_all(dir).map_err(|e| {
+                    SandboxError::Isolation(format!("probe dir {} unusable: {e}", dir.display()))
+                })?;
+            }
+            // The denied directory deliberately receives nothing: a fresh
+            // user-owned directory grants neither the container SID nor ALL
+            // APPLICATION PACKAGES, so the container write must be refused.
+            grant_access(&dirs.granted, profile)?;
+            grant_access(&dirs.granted_sibling, profile)?;
+            Ok(())
+        })();
+        if let Err(e) = setup {
+            dirs.cleanup();
+            return Err(e);
+        }
+        Ok(dirs)
     }
 
+    fn cleanup(&self) {
+        for dir in [&self.denied, &self.granted, &self.granted_sibling] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
+/// Last path component, for `..`-relative command lines.
+fn dir_name(path: &std::path::Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+/// Filesystem half of the boundary verification (see
+/// [`verify_appcontainer_boundary`] for the step list).
+async fn verify_filesystem(
+    profile: &AppContainerProfile,
+    dirs: &ProbeDirs,
+) -> Result<(), SandboxError> {
+    let granted_dir = &dirs.granted;
     let marker = granted_dir.join("ran.tmp");
-    let sibling_marker = granted_sibling.join("ran2.tmp");
-    let denied_target = denied_dir.join("probe.tmp");
+    let sibling_marker = dirs.granted_sibling.join("ran2.tmp");
+    let denied_target = dirs.denied.join("probe.tmp");
+    let granted_sibling_name = dir_name(&dirs.granted_sibling);
+    let denied_name = dir_name(&dirs.denied);
 
     // Positive control first: the same command form and CWD the denial
     // step uses, but writing inside the granted scope.
-    let positive_exit = match run_container_child(profile, &granted_dir, "echo nsk>ran.tmp").await {
-        Ok(code) => code,
-        Err(e) => {
-            cleanup(&[&denied_dir, &granted_dir, &granted_sibling]);
-            return Err(e);
-        }
-    };
+    let positive_exit = run_container_child(profile, granted_dir, "echo nsk>ran.tmp").await?;
     if positive_exit != Some(0) || !marker.exists() {
-        cleanup(&[&denied_dir, &granted_dir, &granted_sibling]);
         return Err(SandboxError::Isolation(format!(
             "AppContainer child failed to write inside its *granted* scope (exit \
              {positive_exit:?}) — the probe machinery (grant, cwd or command) is broken, so \
@@ -659,21 +792,13 @@ async fn verify_inner(profile: &AppContainerProfile) -> Result<(), SandboxError>
     // Second control: the same `..`-relative form the denial uses, aimed
     // at a granted sibling. If this fails, `..` resolution (not the
     // boundary) is what the denial would have measured.
-    let sibling_exit = match run_container_child(
+    let sibling_exit = run_container_child(
         profile,
-        &granted_dir,
+        granted_dir,
         &format!("echo nsk>..\\{granted_sibling_name}\\ran2.tmp"),
     )
-    .await
-    {
-        Ok(code) => code,
-        Err(e) => {
-            cleanup(&[&denied_dir, &granted_dir, &granted_sibling]);
-            return Err(e);
-        }
-    };
+    .await?;
     if sibling_exit != Some(0) || !sibling_marker.exists() {
-        cleanup(&[&denied_dir, &granted_dir, &granted_sibling]);
         return Err(SandboxError::Isolation(format!(
             "AppContainer child failed to write into a *granted* sibling through `..` (exit \
              {sibling_exit:?}) — the probe machinery (grant, cwd or traversal) is broken, so \
@@ -683,21 +808,13 @@ async fn verify_inner(profile: &AppContainerProfile) -> Result<(), SandboxError>
 
     // The security assertion: the same write one directory up, into a
     // sibling the container SID was never granted, must be refused.
-    let denied_exit = match run_container_child(
+    let denied_exit = run_container_child(
         profile,
-        &granted_dir,
+        granted_dir,
         &format!("echo nsk>..\\{denied_name}\\probe.tmp"),
     )
-    .await
-    {
-        Ok(code) => code,
-        Err(e) => {
-            cleanup(&[&denied_dir, &granted_dir, &granted_sibling]);
-            return Err(e);
-        }
-    };
+    .await?;
     let denied_write_happened = denied_target.exists();
-    cleanup(&[&denied_dir, &granted_dir, &granted_sibling]);
 
     if denied_write_happened {
         return Err(SandboxError::Isolation(
@@ -720,6 +837,100 @@ async fn verify_inner(profile: &AppContainerProfile) -> Result<(), SandboxError>
              result is ambiguous"
                 .into(),
         )),
+    }
+}
+
+/// Space-free `System32\curl.exe` path, or `None` when the host has no curl
+/// (Windows 10 1803+ / Server 2019+ ship it) or its path contains spaces —
+/// the probe never builds a quoted command line for `cmd`.
+fn curl_exe() -> Option<std::path::PathBuf> {
+    let root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
+    let path = std::path::Path::new(&root)
+        .join("System32")
+        .join("curl.exe");
+    let space_free = !path.display().to_string().contains(' ');
+    (space_free && path.is_file()).then_some(path)
+}
+
+/// Network half of the boundary verification (see
+/// [`verify_appcontainer_boundary`] for the step list).
+async fn verify_network(
+    profile: &AppContainerProfile,
+    dirs: &ProbeDirs,
+) -> Result<(), SandboxError> {
+    let curl = curl_exe().map(|p| p.display().to_string()).ok_or_else(|| {
+        SandboxError::Isolation(
+            "curl.exe (System32) is missing or its path contains spaces: the container network \
+             boundary cannot be functionally verified on this host"
+                .into(),
+        )
+    })?;
+
+    // Positive control: curl itself must run inside the container, so a
+    // failing connect is a network decision rather than a missing tool.
+    // Its banner goes to the (untouched) stdout pipe — a few hundred bytes,
+    // far below the pipe buffer, so the child cannot block on it.
+    let control_exit =
+        run_container_child(profile, &dirs.granted, &format!("{curl} -s --version")).await?;
+    if control_exit != Some(0) {
+        return Err(SandboxError::Isolation(format!(
+            "curl.exe could not run inside the container (exit {control_exit:?}); the network \
+             denial result would be meaningless"
+        )));
+    }
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")
+        .map_err(|e| SandboxError::Isolation(format!("probe listener bind failed: {e}")))?;
+    let port = listener
+        .local_addr()
+        .map_err(|e| SandboxError::Isolation(format!("probe listener address failed: {e}")))?
+        .port();
+    listener
+        .set_nonblocking(true)
+        .map_err(|e| SandboxError::Isolation(format!("probe listener setup failed: {e}")))?;
+
+    // `&& exit 0 || exit 7` turns curl's result into a distinguishable exit
+    // code: 0 = transfer succeeded, 7 = could not connect (denied).
+    let connect_exit = run_container_child(
+        profile,
+        &dirs.granted,
+        &format!("{curl} -s -o NUL -m 5 http://127.0.0.1:{port}/ && exit 0 || exit 7"),
+    )
+    .await?;
+
+    // Authoritative half: no connection may ever have reached the
+    // listener. On a broken boundary curl's SYN would sit in the accept
+    // backlog even when nothing answered it.
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    match listener.accept() {
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+        Ok(_) => {
+            return Err(SandboxError::Isolation(
+                "a connection from the AppContainer reached the loopback listener — the \
+                 network boundary is NOT enforced on this host"
+                    .into(),
+            ));
+        }
+        Err(e) => {
+            return Err(SandboxError::Isolation(format!(
+                "probe listener accept failed unexpectedly: {e}"
+            )));
+        }
+    }
+
+    match connect_exit {
+        // curl's "couldn't connect to host": the container's socket
+        // operation was refused by the isolation boundary.
+        Some(7) => Ok(()),
+        Some(0) => Err(SandboxError::Isolation(
+            "AppContainer child reached the loopback listener and transferred data — the \
+             network boundary is NOT enforced on this host"
+                .into(),
+        )),
+        other => Err(SandboxError::Isolation(format!(
+            "container connect attempt reported exit {other:?} instead of curl's \
+             \"couldn't connect\" (7) — the probe result is ambiguous"
+        ))),
     }
 }
 

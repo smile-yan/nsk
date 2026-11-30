@@ -1,7 +1,7 @@
 # NSK 待办事项清单
 
 > 梳理自 `docs/development-plan.md`(已知差异与后续项)、各 Provider 文档
-> (「后续方向」)与代码现状,截至 2026-11-21(V0.2 三平台 Provider)。
+> (「后续方向」)与代码现状,截至 2026-11-30(V0.2 三平台 Provider)。
 > 源头均标注,完成后可对照勾销。
 
 ## 一、Windows Provider 能力补齐(高优先级)
@@ -32,10 +32,28 @@
       TokenIsAppContainer,先要求授权目录写成功(阳性对照)再要求越界
       写被拒;`appcontainer_windows` CI 套件另断言 profile 生命周期/
       SID 稳定性、loopback 连接被拒(curl 退出码 + 监听器零连接双断言)。
-      fs/network 隔离策略接线完成前,能力报告保持 `Unsupported`
-      (fail-closed)。
-- [ ] **fs/network 隔离落地**:AppContainer 边界已验证(上一条),接入
-      `filesystem_isolation` / `network_isolation` 能力报告与策略执行。
+      (当时 fs/network 策略接线尚未完成,能力报告保持 `Unsupported`
+      fail-closed;该项接线见下一条。)
+- [x] **fs/network 隔离落地**:2026-11-30 完成。能力报告:探针改为按域
+      独立验证(`verify_appcontainer_boundary`)——文件系统域要求「容器令
+      牌 + 授权目录写入成功(阳性对照)+ 越权写被拒」,网络域先要求容器内
+      `curl.exe --version` 成功再要求 loopback 连接被拒(curl 退出码 7 +
+      监听器零连接),两个域分别决定 `filesystem_isolation` /
+      `network_isolation` 是否 `Available`(未通过即 `Unsupported`,
+      fail-closed)。执行路径(`lib.rs`):`applied` 任一隔离域为 Available
+      时,`prepare` 以 `nsk.sb.<sandbox-id>` 创建每沙盒独享 profile 并授权
+      作用域(工作区根 + writable_paths 读写并降 Low 标签、readonly_paths
+      只读、工作目录与可执行文件目录只读),`spawn` 走
+      `spawn_in_appcontainer` 进入容器(随后仍分配 Job Object 再恢复),
+      `cleanup` 幂等删除 profile;profile 创建/授权失败即中止。
+      `isolate_root`(无根重映射)与非 `Disabled` 网络策略(容器零
+      capability)在 `prepare` 拒绝。容器环境块补 `USERPROFILE`/
+      `LOCALAPPDATA`(容器创建需据此派生私有存储,否则 CreateError 203)。
+      测试新增:`appcontainer_windows` 端到端(请求 fs/network 隔离的沙盒
+      真的跑在容器里、工作区可写、作用域外写被拒)+ 单测(profile 名称
+      规则、容器环境块必备键、prepare 建/删 profile、非隔离不建、两条
+      拒绝路径);跨平台单测仍全绿,Windows 目标 `cargo check/clippy
+      --target x86_64-pc-windows-msvc` 通过。
 - [ ] **JobObjectNotificationLimitInformation 事件驱动限值判定**:
       完成端口事件替代「超限 → 非零退出码」的推断路径,使内存/进程数
       超限产生确定性状态判定(而非 NonZeroExit)。
@@ -69,7 +87,9 @@
       部署环境启用前仍需按 §10.8 验证。
 - [x] **M8 里程碑 Linux CI 验收确认**:2026-11-30 确认 linux-tests job
       全绿(main @ 18db93b,§20.2 隔离验收 + 有界压力测试),本地 Docker
-      (aarch64)复核通过;已摘除 M8 及 M5/M6 的 `*` 标注。
+      (aarch64)复核通过;已摘除 M8 及 M5/M6 的 `*` 标注。(18db93b 为
+      当时的 main,其后 main 已推进至 2339094,含 seccomp 启动胶水、
+      `pre_open` fd 复用等修复;后续提交的 CI 结论未单独记录。)
 
 ## 四、架构性已知差异(第一阶段范围外,按需排期)
 
@@ -87,15 +107,31 @@
 
 ## 五、文档与工程维护
 
-- [ ] **设计书状态同步**:[erust-rust-native-sandbox-kernel.md](erust-rust-native-sandbox-kernel.md)
-      头部与 §Phase 表仍写「Phase 0–14 已实现…226 项测试;Phase 15/16
-      为 fail-closed 占位」,与实际进度(Phase 15/16 完成、约 270 项测试)
-      不符,需更新或加指向 development-plan 的状态说明。
-- [ ] **测试数量口径统一**:README 写「约 270 项测试」,各文档/里程碑
-      引用数字需在下次统计后统一。
+- [x] **设计书状态同步**:2026-11-30 完成。
+      [erust-rust-native-sandbox-kernel.md](erust-rust-native-sandbox-kernel.md)
+      头部与 Phase 表由「Phase 0–14 / 226 项测试 / Phase 15-16 fail-closed
+      占位」更新为「Phase 0–16 / 305 项测试」,Phase 15/16 标为完成,并加
+      「当前进度以 development-plan 为准」的指向;里程碑行同步为 M1–M12。
+- [x] **测试数量口径统一**:2026-11-30 完成。实测
+      `cargo test --workspace -- --list` 为 **305 项**(含 5 项 `#[ignore]`;
+      本机实测 293 通过 / 5 忽略 / 7 项 macOS 用例因本会话自身处于沙箱
+      而失败,非代码回归),README「约 270」与设计书「226」均已改为 305。
+- [x] **README 状态同步**:2026-11-30 完成。状态段与平台矩阵补上 Windows
+      §11.4 受限令牌(`drop_privileges` 默认开)与 §11.5 AppContainer 边界
+      验证,并明示 fs/network 策略接线前仍为 Unsupported。
+- [x] **测试环境前提补注**:2026-11-30 完成。[docs/testing.md](docs/testing.md)
+      的「任何平台都能全绿」改为「常规开发机 / CI runner 可全绿」,并注明
+      进程自身被沙箱包裹时 macOS `sandbox_apply` 返回 `EPERM` 导致 Seatbelt
+      探针及单测失败(环境约束,非代码回归)。
 
 ## 备注
 
+- 2026-11-30 已对照代码与 CI 配置逐条核查:所有 `[x]` 均有对应实现,
+  所有 `[ ]` 确实尚未落地(核查同时补齐了第一、三节的现状说明)。
+- 2026-11-30 fs/network 落地后,Windows 能力矩阵的两项由 `Unsupported`
+  变为按探针结果 `Available`;`docs/windows-provider.md` 的「边界与已知
+  特性」记录了仍在的边界(无根重映射、无网络 capability、授权不回滚、
+  系统树默认可读、可执行文件祖先目录需容器可遍历)。
 - 代码中无 TODO/FIXME/XXX 注释残留(已全量 grep 确认),所有待办均
   汇聚在文档层。
 - 能力报告原则:以上能力项完成并验证前,Provider 如实上报

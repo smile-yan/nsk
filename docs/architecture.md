@@ -95,6 +95,6 @@ Running → Collecting → Cleaning → Completed
 资源限制与进程终止由两层机制共同保证：
 
 1. **Supervisor 层（跨平台）**：wall-time 定时器、输出限额（有界缓冲 + 触发终止）、rlimit（NOFILE/FSIZE/CPU/AS）、进程组 SIGTERM→SIGKILL 升级、退出后进程组清扫。
-2. **Provider 层（平台）**：Linux 上为 cgroups v2（memory.max / cpu.max / pids.max / cgroup.kill）+ namespaces + seccomp；macOS 上为 Seatbelt 拒绝式 profile + supervisor 看门狗（反应式）；Windows 上为 Job Objects（内存/进程数/CPU rate 硬限 + TerminateJobObject）。
+2. **Provider 层（平台）**：Linux 上为 cgroups v2（memory.max / cpu.max / pids.max / cgroup.kill）+ namespaces + seccomp；macOS 上为 Seatbelt 拒绝式 profile + supervisor 看门狗（反应式）；Windows 上为 Job Objects（内存/进程数/CPU rate 硬限 + TerminateJobObject）与 AppContainer（文件系统/网络隔离）。
 
 监控永远不能替代强制（§7.4）；cgroup 事件（memory.events 的 oom_kill、pids.events 的 max）是状态判定的**确定性证据**，而退出码本身永远不能单独证明 OOM。
