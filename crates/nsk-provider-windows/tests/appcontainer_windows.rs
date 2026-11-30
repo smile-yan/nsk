@@ -80,10 +80,13 @@ fn dump_acl(tag: &str, path: &std::path::Path) {
     eprintln!("ACDIAG[acl:{tag}] {}", one_line(&text));
 }
 
-/// Temporary diagnostic: run one simple container command and report what
-/// it saw (exit code, stdout, stderr) so the exact failing operation is
-/// identifiable.
-async fn ac_step(profile: &AppContainerProfile, tag: &str, cmd: &str) {
+/// Run one simple container command and **require exit code 0**. Every
+/// control is hard-asserted: the test must never pass because a later step
+/// happened to create a file an earlier step was supposed to create (the
+/// vacuous-assertion failure mode this suite exists to avoid). The
+/// captured output is printed either way so a failure report shows what
+/// the child actually said.
+async fn ac_ok(profile: &AppContainerProfile, tag: &str, cmd: &str) -> (String, String) {
     let (info, out, err) = run_container(profile, cmd).await;
     eprintln!(
         "ACDIAG[step:{tag}] exit={:?} stdout={:?} stderr={:?}",
@@ -91,6 +94,15 @@ async fn ac_step(profile: &AppContainerProfile, tag: &str, cmd: &str) {
         one_line(&out),
         one_line(&err)
     );
+    assert_eq!(
+        info.exit_code,
+        Some(0),
+        "container step {tag:?} failed: `{cmd}` → exit={:?} stdout={:?} stderr={:?}",
+        info.exit_code,
+        one_line(&out),
+        one_line(&err)
+    );
+    (out, err)
 }
 
 fn container_spec(script: &str) -> ProcessSpec {
@@ -203,45 +215,69 @@ async fn filesystem_boundary_denies_outside_and_allows_granted() {
     // literal backslashes and the redirect fails with a *syntax* error,
     // silently voiding the denial assertion. The script itself lives in
     // the granted dir so the container can read it.
-    let granted_target = granted.join("ok.txt");
+    //
+    // Three distinct markers: `ok.txt` is the direct-write positive
+    // control, `ran.txt` proves the batch itself executed (so the absent
+    // `escape.tmp` cannot be "the script never ran"), and `escape.tmp` is
+    // the out-of-scope write that must be denied.
+    let ok_marker = granted.join("ok.txt");
+    let ran_marker = granted.join("ran.txt");
     let denied_target = denied.join("escape.tmp");
     let script = granted.join("write.bat");
     std::fs::write(
         &script,
         format!(
             "@echo nsk> \"{}\"\r\n@echo nsk> \"{}\"\r\n",
-            granted_target.display(),
+            ran_marker.display(),
             denied_target.display()
         ),
     )
     .unwrap();
 
-    // Diagnostic: what did the script file itself inherit, and which
-    // single operation fails from inside the container?
+    // Diagnostic: what did the script file itself inherit?
     dump_acl("script", &script);
-    ac_step(&profile, "whoami-groups", "whoami /groups").await;
-    ac_step(&profile, "type-system", "type %SystemRoot%\\win.ini").await;
-    ac_step(&profile, "type-script", &format!("type {}", script.display())).await;
-    ac_step(&profile, "dir-granted", &format!("dir /b {}", granted.display())).await;
-    ac_step(
+
+    // Controls, each hard-asserted so the denial below cannot pass
+    // vacuously:
+    // 0. the container can read a system file at all (spawn + pipes work);
+    // 1. it can read the batch script from the granted scope — the
+    //    inherited grant reaches files created after `grant_access`;
+    // 2. it can write a file into the granted scope (positive control).
+    ac_ok(
         &profile,
-        "write-direct",
-        &format!("echo nsk>{}", granted_target.display()),
+        "read-system",
+        "type %SystemRoot%\\System32\\drivers\\etc\\hosts",
     )
     .await;
+    ac_ok(
+        &profile,
+        "read-script",
+        &format!("type {}", script.display()),
+    )
+    .await;
+    ac_ok(
+        &profile,
+        "write-direct",
+        &format!("echo nsk>{}", ok_marker.display()),
+    )
+    .await;
+    let content = std::fs::read_to_string(&ok_marker)
+        .unwrap_or_else(|e| panic!("direct write control created no readable file: {e}"));
+    assert!(content.contains("nsk"));
 
     let (info, out, err) = run_container(&profile, &script.display().to_string()).await;
 
-    // Positive control: the granted write must succeed — otherwise the
-    // denial below proves nothing (child broken ≠ boundary enforced).
-    let content = std::fs::read_to_string(&granted_target).unwrap_or_else(|e| {
-        panic!(
-            "write inside the granted scope must succeed (positive control for the \
-             denial below): {e}; child exit={:?} stdout={out:?} stderr={err:?}",
-            info.exit_code
-        )
-    });
-    assert!(content.contains("nsk"));
+    // The batch must have executed: without `ran.txt` the absence of the
+    // denied target below proves nothing ("script never ran" would look
+    // identical to "boundary enforced").
+    assert!(
+        ran_marker.exists(),
+        "container child did not execute the batch script — the denial assertion below \
+         would be vacuous; exit={:?} stdout={:?} stderr={:?}",
+        info.exit_code,
+        one_line(&out),
+        one_line(&err)
+    );
 
     // The security assertion: the out-of-scope write must be denied. The
     // filesystem state is the assertion, not cmd's exit-code semantics.
