@@ -44,7 +44,7 @@ use windows_sys::Win32::System::Threading::{
     DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess, INFINITE,
     InitializeProcThreadAttributeList, LOGON_WITH_PROFILE, LPPROC_THREAD_ATTRIBUTE_LIST,
     PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
-    PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOEXW, TerminateProcess,
+    PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW, TerminateProcess,
     UpdateProcThreadAttribute, WaitForSingleObject,
 };
 
@@ -315,17 +315,29 @@ fn spawn_inner(
                     // interactive admins on CI runners: the Secondary
                     // Logon service performs the spawn (it holds the
                     // privileges) and grants the token access to the
-                    // caller's window station/desktop. The probe verifies
-                    // whichever path the host actually supports.
+                    // caller's window station/desktop.
+                    //
+                    // Two honest caveats of this path:
+                    // * seclogon rejects STARTUPINFOEX attribute lists
+                    //   (ERROR_INVALID_PARAMETER), so the spawn goes
+                    //   through a plain STARTUPINFOW — the
+                    //   PROC_THREAD_ATTRIBUTE_HANDLE_LIST allowlist does
+                    //   NOT apply and the child inherits every inheritable
+                    //   handle in this process, not just the three pipe
+                    //   ends. The primary AsUser path keeps the allowlist;
+                    //   the probe verifies whichever path the host
+                    //   actually supports, end-to-end.
+                    let mut si_plain: STARTUPINFOW = si.StartupInfo;
+                    si_plain.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
                     let rc = CreateProcessWithTokenW(
                         token.raw_handle(),
                         LOGON_WITH_PROFILE,
                         std::ptr::null(),
                         cmdline_buf.as_mut_ptr(),
-                        flags,
+                        flags & !EXTENDED_STARTUPINFO_PRESENT,
                         env_block.as_ptr() as *const core::ffi::c_void,
                         cwd_buf.as_ref().map_or(std::ptr::null(), |v| v.as_ptr()),
-                        &si as *const STARTUPINFOEXW as *const _,
+                        &si_plain,
                         &mut pi,
                     );
                     if rc == 0 {
