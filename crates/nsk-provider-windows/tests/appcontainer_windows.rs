@@ -62,6 +62,37 @@ impl Drop for ProfileCleanup {
     }
 }
 
+/// Collapse multi-line tool output into one log line so CI greps see it.
+fn one_line(s: &str) -> String {
+    s.replace(['\r', '\n', '\t'], " | ")
+}
+
+/// Temporary diagnostic: dump a path's DACL + integrity label inline.
+fn dump_acl(tag: &str, path: &std::path::Path) {
+    let text = match std::process::Command::new("icacls").arg(path).output() {
+        Ok(o) => format!(
+            "{}{}",
+            String::from_utf8_lossy(&o.stdout),
+            String::from_utf8_lossy(&o.stderr)
+        ),
+        Err(e) => format!("icacls failed: {e}"),
+    };
+    eprintln!("ACDIAG[acl:{tag}] {}", one_line(&text));
+}
+
+/// Temporary diagnostic: run one simple container command and report what
+/// it saw (exit code, stdout, stderr) so the exact failing operation is
+/// identifiable.
+async fn ac_step(profile: &AppContainerProfile, tag: &str, cmd: &str) {
+    let (info, out, err) = run_container(profile, cmd).await;
+    eprintln!(
+        "ACDIAG[step:{tag}] exit={:?} stdout={:?} stderr={:?}",
+        info.exit_code,
+        one_line(&out),
+        one_line(&err)
+    );
+}
+
 fn container_spec(script: &str) -> ProcessSpec {
     let mut spec = ProcessSpec::new("cmd.exe").arg("/C").arg(script);
     // CreateProcess rejects a custom environment block without SystemRoot
@@ -163,14 +194,8 @@ async fn filesystem_boundary_denies_outside_and_allows_granted() {
 
     // Diagnostic: dump the resulting ACL + integrity label so CI failures
     // show whether the grant actually landed on disk.
-    if let Ok(out) = std::process::Command::new("icacls").arg(&granted).output() {
-        eprintln!(
-            "icacls {}:\n{}{}",
-            granted.display(),
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
+    dump_acl("tempdir", root.path());
+    dump_acl("granted", &granted);
 
     // One batch script performs both writes. A batch file (not
     // `cmd /C <inline>`) because cmd does not follow MSVCRT quote rules —
@@ -190,6 +215,20 @@ async fn filesystem_boundary_denies_outside_and_allows_granted() {
         ),
     )
     .unwrap();
+
+    // Diagnostic: what did the script file itself inherit, and which
+    // single operation fails from inside the container?
+    dump_acl("script", &script);
+    ac_step(&profile, "whoami-groups", "whoami /groups").await;
+    ac_step(&profile, "type-system", "type %SystemRoot%\\win.ini").await;
+    ac_step(&profile, "type-script", &format!("type {}", script.display())).await;
+    ac_step(&profile, "dir-granted", &format!("dir /b {}", granted.display())).await;
+    ac_step(
+        &profile,
+        "write-direct",
+        &format!("echo nsk>{}", granted_target.display()),
+    )
+    .await;
 
     let (info, out, err) = run_container(&profile, &script.display().to_string()).await;
 
