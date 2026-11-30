@@ -39,6 +39,19 @@ impl RestrictedToken {
     /// `CreateRestrictedToken` requires no special privilege, so this
     /// works for ordinary user processes (probed/verified, not assumed).
     pub fn from_current_process() -> Result<Self, SandboxError> {
+        // Best effort: CreateProcessAsUserW needs SeIncreaseQuotaPrivilege
+        // (and SeAssignPrimaryTokenPrivilege unless its restricted-token
+        // exemption applies). Both are held-but-disabled in a default
+        // elevated admin token; enabling them here is harmless where the
+        // spawn needs neither, and the probe verifies the combined path
+        // end-to-end regardless. Failures are ignored on purpose — a
+        // caller without these privileges (standard user) relies on the
+        // documented exemption instead.
+        enable_privileges_best_effort(&[
+            windows_sys::Win32::Security::SE_INCREASE_QUOTA_NAME,
+            windows_sys::Win32::Security::SE_ASSIGNPRIMARYTOKEN_NAME,
+        ]);
+
         // SAFETY: standard token query/duplicate protocol; every handle is
         // closed on all error paths and the final handle is owned by the
         // returned struct (closed in Drop).
@@ -210,6 +223,50 @@ impl Drop for RestrictedToken {
 pub fn last_error() -> u32 {
     // SAFETY: GetLastError is thread-local and always safe.
     unsafe { windows_sys::Win32::Foundation::GetLastError() }
+}
+
+/// Best-effort enable of `privileges` on the current process token.
+/// Privileges the token does not hold are silently skipped (the caller
+/// must not depend on the outcome — verification happens at spawn time).
+fn enable_privileges_best_effort(privileges: &[windows_sys::core::PCWSTR]) {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::Security::{
+        AdjustTokenPrivileges, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, SE_PRIVILEGE_ENABLED,
+        TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    // SAFETY: documented AdjustTokenPrivileges protocol; the token handle
+    // is closed on all paths and every failure is deliberately ignored.
+    unsafe {
+        let mut token: HANDLE = std::ptr::null_mut();
+        if OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+            &mut token,
+        ) == 0
+        {
+            return;
+        }
+        for &name in privileges {
+            let mut luid = std::mem::zeroed();
+            if LookupPrivilegeValueW(std::ptr::null(), name, &mut luid) == 0 {
+                continue;
+            }
+            let tp = TOKEN_PRIVILEGES {
+                PrivilegeCount: 1,
+                Privileges: [LUID_AND_ATTRIBUTES {
+                    Luid: luid,
+                    Attributes: SE_PRIVILEGE_ENABLED,
+                }],
+            };
+            // ERROR_NOT_ALL_ASSIGNED (privilege not held) is fine — the
+            // restricted-token exemption may make it unnecessary.
+            let _ =
+                AdjustTokenPrivileges(token, 0, &tp, 0, std::ptr::null_mut(), std::ptr::null_mut());
+        }
+        CloseHandle(token);
+    }
 }
 
 #[cfg(test)]

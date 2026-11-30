@@ -34,14 +34,15 @@ use nsk_core::result::ExitInfo;
 use nsk_supervisor::monitor::{ChildExit, ChildExitFuture, PreSpawnedChild};
 use nsk_supervisor::process::ProcessSpec;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation, WAIT_FAILED,
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_PRIVILEGE_NOT_HELD, HANDLE, HANDLE_FLAG_INHERIT,
+    SetHandleInformation, WAIT_FAILED,
 };
 use windows_sys::Win32::Security::{SECURITY_ATTRIBUTES, SECURITY_CAPABILITIES};
 use windows_sys::Win32::System::Pipes::CreatePipe;
 use windows_sys::Win32::System::Threading::{
-    CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW, CreateProcessW,
+    CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW, CreateProcessW, CreateProcessWithTokenW,
     DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess, INFINITE,
-    InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
+    InitializeProcThreadAttributeList, LOGON_WITH_PROFILE, LPPROC_THREAD_ATTRIBUTE_LIST,
     PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
     PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOEXW, TerminateProcess,
     UpdateProcThreadAttribute, WaitForSingleObject,
@@ -287,19 +288,54 @@ fn spawn_inner(
         let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
         let flags = spec.creation_flags | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT;
         let rc = match identity {
-            SpawnIdentity::Token(token) => CreateProcessAsUserW(
-                token.raw_handle(),
-                std::ptr::null(),
-                cmdline_buf.as_mut_ptr(),
-                std::ptr::null(),
-                std::ptr::null(),
-                1, // inherit handles — restricted to the allowlist above
-                flags,
-                env_block.as_ptr() as *const core::ffi::c_void,
-                cwd_buf.as_ref().map_or(std::ptr::null(), |v| v.as_ptr()),
-                &si as *const STARTUPINFOEXW as *const _,
-                &mut pi,
-            ),
+            SpawnIdentity::Token(token) => {
+                let rc = CreateProcessAsUserW(
+                    token.raw_handle(),
+                    std::ptr::null(),
+                    cmdline_buf.as_mut_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    1, // inherit handles — restricted to the allowlist above
+                    flags,
+                    env_block.as_ptr() as *const core::ffi::c_void,
+                    cwd_buf.as_ref().map_or(std::ptr::null(), |v| v.as_ptr()),
+                    &si as *const STARTUPINFOEXW as *const _,
+                    &mut pi,
+                );
+                if rc != 0 {
+                    rc
+                } else {
+                    let err = last_error();
+                    if err != ERROR_ACCESS_DENIED && err != ERROR_PRIVILEGE_NOT_HELD {
+                        return Err(spawn_err("CreateProcessAsUserW"));
+                    }
+                    // Fallback for contexts where the caller holds neither
+                    // SeAssignPrimaryTokenPrivilege (SYSTEM-only) nor a
+                    // working restricted-token exemption — e.g. elevated
+                    // interactive admins on CI runners: the Secondary
+                    // Logon service performs the spawn (it holds the
+                    // privileges) and grants the token access to the
+                    // caller's window station/desktop. The probe verifies
+                    // whichever path the host actually supports.
+                    let rc = CreateProcessWithTokenW(
+                        token.raw_handle(),
+                        LOGON_WITH_PROFILE,
+                        std::ptr::null(),
+                        cmdline_buf.as_mut_ptr(),
+                        flags,
+                        env_block.as_ptr() as *const core::ffi::c_void,
+                        cwd_buf.as_ref().map_or(std::ptr::null(), |v| v.as_ptr()),
+                        &si as *const STARTUPINFOEXW as *const _,
+                        &mut pi,
+                    );
+                    if rc == 0 {
+                        return Err(spawn_err(
+                            "CreateProcessAsUserW + CreateProcessWithTokenW fallback",
+                        ));
+                    }
+                    rc
+                }
+            }
             SpawnIdentity::AppContainer(_) => CreateProcessW(
                 std::ptr::null(),
                 cmdline_buf.as_mut_ptr(),
