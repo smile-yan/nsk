@@ -280,7 +280,7 @@ fn apply_pre_open(
     path: PathBuf,
     target_fd: i32,
 ) -> Result<(), SandboxError> {
-    // SAFETY: the closure only calls open/dup2/close (async-signal-safe)
+    // SAFETY: the closure only calls open/dup2/close/fcntl (async-signal-safe)
     // and runs between fork and exec.
     unsafe {
         cmd.pre_exec(move || {
@@ -297,14 +297,42 @@ fn apply_pre_open(
             if fd < 0 {
                 return Err(std::io::Error::last_os_error());
             }
-            if libc::dup2(fd, target_fd) == -1 {
-                let e = std::io::Error::last_os_error();
-                libc::close(fd);
-                return Err(e);
-            }
-            libc::close(fd);
-            Ok(())
+            install_fd_at(fd, target_fd)
         });
+    }
+    Ok(())
+}
+
+/// Install `fd` at `target_fd` so the child inherits it across exec.
+///
+/// `dup2(fd, fd)` is a no-op that *keeps* `FD_CLOEXEC`, so the naive
+/// open→dup2→close sequence closes the target whenever `open` happens to
+/// return the target fd itself (likely when the fd table is densely packed,
+/// e.g. several concurrent sandboxes). bubblewrap then dies with
+/// "Can't read seccomp data: Bad file descriptor" and the sandbox never
+/// starts. Clear close-on-exec explicitly and never close the target.
+#[cfg(unix)]
+fn install_fd_at(fd: i32, target_fd: i32) -> std::io::Result<()> {
+    if fd != target_fd {
+        // SAFETY: plain fd manipulation on fds owned by this process.
+        if unsafe { libc::dup2(fd, target_fd) } == -1 {
+            let e = std::io::Error::last_os_error();
+            // SAFETY: `fd` is still ours; closing it keeps the error path clean.
+            unsafe {
+                libc::close(fd);
+            }
+            return Err(e);
+        }
+        // SAFETY: same.
+        unsafe {
+            libc::close(fd);
+        }
+    }
+    // dup2 clears close-on-exec on the duplicate, but does nothing when
+    // oldfd == newfd, so clear it unconditionally.
+    // SAFETY: fcntl on an fd this process owns.
+    if unsafe { libc::fcntl(target_fd, libc::F_SETFD, 0) } == -1 {
+        return Err(std::io::Error::last_os_error());
     }
     Ok(())
 }
@@ -386,5 +414,85 @@ mod tests {
         let _cmd = build_command(&spec).expect("command builds");
         // env_clear + explicit env applied at spawn time; here we only check
         // construction succeeds.
+    }
+
+    /// Regression: `open` returning the target fd itself made the old
+    /// implementation close it (`dup2(fd, fd)` is a no-op), so bwrap reported
+    /// "Can't read seccomp data: Bad file descriptor" and the sandbox never
+    /// started. The fd must stay open *and* survive exec.
+    #[cfg(unix)]
+    #[test]
+    fn install_fd_at_keeps_target_when_open_returns_it() {
+        use std::os::fd::AsRawFd;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("payload");
+        std::fs::write(&path, b"payload").expect("write payload");
+        let file = std::fs::File::open(&path).expect("open payload");
+        let fd = file.as_raw_fd();
+
+        // Simulate the O_CLOEXEC open that pre_open performs.
+        // SAFETY: fcntl on a descriptor this process owns.
+        unsafe {
+            assert_ne!(libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC), -1);
+        }
+        // open() returned the target: fd == target_fd.
+        install_fd_at(fd, fd).expect("install");
+
+        // SAFETY: fcntl/read on a descriptor this process owns.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        assert!(
+            flags >= 0,
+            "target fd was closed: {}",
+            std::io::Error::last_os_error()
+        );
+        assert_eq!(flags & libc::FD_CLOEXEC, 0, "target fd must survive exec");
+        let mut buf = [0u8; 7];
+        // SAFETY: reading into a stack buffer of matching length.
+        let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+        assert_eq!(n, 7, "target fd no longer refers to the payload");
+        assert_eq!(&buf, b"payload");
+    }
+
+    /// The ordinary path: a different source fd is duplicated onto the target,
+    /// the source is closed and the target carries the payload.
+    #[cfg(unix)]
+    #[test]
+    fn install_fd_at_duplicates_and_closes_source() {
+        use std::os::fd::AsRawFd;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("payload");
+        std::fs::write(&path, b"payload").expect("write payload");
+        // `install_fd_at` closes the source fd, so the owner must not close it
+        // a second time (Rust aborts on double-close).
+        let file = std::mem::ManuallyDrop::new(std::fs::File::open(&path).expect("open payload"));
+        let src = file.as_raw_fd();
+        // An occupied fd far away from `src`, so the dup2 path is exercised.
+        // SAFETY: F_DUPFD on a descriptor this process owns.
+        let target = unsafe { libc::fcntl(src, libc::F_DUPFD, 64) };
+        assert!(
+            target >= 64,
+            "F_DUPFD failed: {}",
+            std::io::Error::last_os_error()
+        );
+
+        install_fd_at(src, target).expect("install");
+
+        let mut buf = [0u8; 7];
+        // SAFETY: read into a stack buffer of matching length.
+        let n = unsafe { libc::read(target, buf.as_mut_ptr().cast(), buf.len()) };
+        assert_eq!(n, 7, "target fd does not carry the payload");
+        assert_eq!(&buf, b"payload");
+        // SAFETY: fcntl on a descriptor this process owns.
+        assert_eq!(
+            unsafe { libc::fcntl(src, libc::F_GETFD) },
+            -1,
+            "source fd must be closed after the move"
+        );
+        // SAFETY: closing a descriptor we created.
+        unsafe {
+            libc::close(target);
+        }
     }
 }

@@ -476,6 +476,7 @@ dependencies = [
  "nsk-core",
  "nsk-resource",
  "serde",
+ "tempfile",
  "tokio",
  "tokio-util",
  "tracing",
