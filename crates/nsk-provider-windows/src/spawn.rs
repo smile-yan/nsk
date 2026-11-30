@@ -341,9 +341,11 @@ fn spawn_inner(
                         &mut pi,
                     );
                     if rc == 0 {
-                        return Err(spawn_err(
-                            "CreateProcessAsUserW + CreateProcessWithTokenW fallback",
-                        ));
+                        let fallback_err = last_error();
+                        return Err(SandboxError::Spawn(format!(
+                            "CreateProcessAsUserW failed: {err}; \
+                             CreateProcessWithTokenW fallback failed: {fallback_err}"
+                        )));
                     }
                     rc
                 }

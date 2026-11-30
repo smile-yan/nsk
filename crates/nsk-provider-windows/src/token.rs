@@ -227,6 +227,70 @@ impl RestrictedToken {
     }
 }
 
+/// Which spawn-relevant privileges the *caller* token holds (present in
+/// the token, whether enabled or not), as a human-readable diagnostic
+/// string. Hardened hosts (e.g. CI runners whose worker tokens are
+/// privilege-stripped) make restricted-token spawn impossible through any
+/// documented API; this fact belongs in the probe diagnostics instead of
+/// being rediscovered from opaque Win32 error codes.
+pub fn caller_spawn_privilege_facts() -> String {
+    use windows_sys::Win32::Security::{
+        LookupPrivilegeValueW, SE_ASSIGNPRIMARYTOKEN_NAME, SE_IMPERSONATE_NAME,
+        SE_INCREASE_QUOTA_NAME,
+    };
+
+    let names: [(&str, windows_sys::core::PCWSTR); 3] = [
+        ("SeIncreaseQuota", SE_INCREASE_QUOTA_NAME),
+        ("SeImpersonate", SE_IMPERSONATE_NAME),
+        ("SeAssignPrimaryToken", SE_ASSIGNPRIMARYTOKEN_NAME),
+    ];
+    // SAFETY: standard token query protocol; handle closed on all paths.
+    unsafe {
+        let mut token: HANDLE = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return format!("privilege facts unavailable: {}", last_error());
+        }
+        let mut len = 0u32;
+        let _ = GetTokenInformation(token, TokenPrivileges, std::ptr::null_mut(), 0, &mut len);
+        let mut buf = vec![0u8; len as usize];
+        let rc = GetTokenInformation(
+            token,
+            TokenPrivileges,
+            buf.as_mut_ptr() as *mut core::ffi::c_void,
+            len,
+            &mut len,
+        );
+        CloseHandle(token);
+        if rc == 0 {
+            return format!("privilege facts unavailable: {}", last_error());
+        }
+        let privileges = &*(buf.as_ptr() as *const TOKEN_PRIVILEGES);
+        let entries = std::slice::from_raw_parts(
+            privileges.Privileges.as_ptr(),
+            privileges.PrivilegeCount as usize,
+        );
+
+        let mut facts = Vec::new();
+        for (label, name) in names {
+            let mut luid = std::mem::zeroed();
+            if LookupPrivilegeValueW(std::ptr::null(), name, &mut luid) == 0 {
+                facts.push(format!("{label}=?"));
+                continue;
+            }
+            let state = match entries
+                .iter()
+                .find(|p| p.Luid.LowPart == luid.LowPart && p.Luid.HighPart == luid.HighPart)
+            {
+                None => "missing",
+                Some(p) if (p.Attributes & 2) != 0 => "enabled",
+                Some(_) => "held-disabled",
+            };
+            facts.push(format!("{label}={state}"));
+        }
+        facts.join(", ")
+    }
+}
+
 /// The restricting-SID list for [`RestrictedToken`] (§11.4): the caller's
 /// own user and logon-session SIDs plus Everyone / BUILTIN\Users /
 /// RESTRICTED — the canonical set that keeps ordinary user-level access

@@ -105,7 +105,9 @@ async fn probe_capabilities_windows() -> PlatformCapabilities {
                         codes::CAPABILITY_UNVERIFIED,
                         format!(
                             "restricted-token machinery works but spawning with the \
-                                 token failed functional verification: {e}"
+                                 token failed functional verification: {e} \
+                                 [caller privileges: {}]",
+                            crate::token::caller_spawn_privilege_facts()
                         ),
                     ));
                     CapabilityStatus::Failed
