@@ -47,7 +47,11 @@ Windows 没有 namespace / cgroups / POSIX rlimits，按 §11 要求独立设计
   （阳性对照）再要求越界写被拒；网络——先要求容器内 `curl.exe --version`
   成功（阳性对照），再要求其 loopback 连接失败（curl 退出码 7）**且**
   监听器零连接。两个域独立报告，失败即对应能力保持 Unsupported
-  （fail-closed）。
+  （fail-closed）。网络半段的 `curl.exe` 由**父进程直接以容器身份拉起**，
+  不经 `cmd`：容器内子进程再让 cmd 创建第二个进程会被拒（"Access is
+  denied."，退出码 1，2026-11-30 Windows CI 实测，工具可读也一样），
+  而同一个镜像由父进程持有容器令牌创建则正常；直连同时让 curl 的真实
+  退出码与 stderr 可观测，不被 cmd 的 errorlevel 抹平。
 - **策略接线（能力报告 + 执行路径）**：能力报告按域取探针结果
   （`filesystem_isolation` / `network_isolation`）。执行路径上，
   解析后 `applied.isolation.filesystem|network` 为 Available 时：

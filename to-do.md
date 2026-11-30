@@ -40,7 +40,9 @@
       `curl.exe --version` 成功再要求 loopback 连接被拒(curl 退出码 7 +
       监听器零连接),两个域分别决定 `filesystem_isolation` /
       `network_isolation` 是否 `Available`(未通过即 `Unsupported`,
-      fail-closed)。执行路径(`lib.rs`):`applied` 任一隔离域为 Available
+      fail-closed)。网络域的 curl 由父进程直接以容器身份拉起(不经 cmd:
+      容器内进程再创建子进程会被拒,退出码 1;直连还能拿到 curl 真实
+      退出码与 stderr)。执行路径(`lib.rs`):`applied` 任一隔离域为 Available
       时,`prepare` 以 `nsk.sb.<sandbox-id>` 创建每沙盒独享 profile 并授权
       作用域(工作区根 + writable_paths 读写并降 Low 标签、readonly_paths
       只读、工作目录与可执行文件目录只读),`spawn` 走

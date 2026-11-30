@@ -122,8 +122,12 @@ async fn ac_ok(
     (out, err)
 }
 
-fn container_spec(cwd: &std::path::Path, script: &str) -> ProcessSpec {
-    let mut spec = ProcessSpec::new("cmd.exe").arg("/C").arg(script);
+fn argv_spec(cwd: &std::path::Path, argv: &[&str]) -> ProcessSpec {
+    let (program, args) = argv.split_first().expect("argv must not be empty");
+    let mut spec = ProcessSpec::new(*program);
+    for arg in args {
+        spec = spec.arg(*arg);
+    }
     // The child runs with the directory under test as its CWD and uses
     // plain relative names, so no command line carries a quoted path (cmd
     // does not follow MSVCRT quote rules) and no batch file is involved.
@@ -141,17 +145,22 @@ fn container_spec(cwd: &std::path::Path, script: &str) -> ProcessSpec {
     spec
 }
 
-/// Spawn a container child running `script`, resume it, wait for exit and
+/// `cmd /C <script>` spec — the form every filesystem assertion uses.
+fn container_spec(cwd: &std::path::Path, script: &str) -> ProcessSpec {
+    argv_spec(cwd, &["cmd.exe", "/C", script])
+}
+
+/// Spawn a container child running `argv`, resume it, wait for exit and
 /// drain its pipes. Returns (exit info, stdout, stderr) so assertions can
 /// quote what the child actually said — a silent "file absent" is
 /// ambiguous between "denied" and "child broken".
-async fn run_container(
+async fn run_container_argv(
     profile: &AppContainerProfile,
     cwd: &std::path::Path,
-    script: &str,
+    argv: &[&str],
 ) -> (ExitInfo, String, String) {
     use std::io::Read;
-    let child = spawn_in_appcontainer(&container_spec(cwd, script), profile)
+    let child = spawn_in_appcontainer(&argv_spec(cwd, argv), profile)
         .expect("AppContainer spawn must succeed once profile creation works");
     nsk_provider_windows::job::resume_process_threads(child.pid).expect("resume container child");
     let waited = tokio::time::timeout(Duration::from_secs(30), child.exit)
@@ -168,6 +177,25 @@ async fn run_container(
     let _ = out_file.read_to_string(&mut stdout);
     let _ = err_file.read_to_string(&mut stderr);
     (info, stdout, stderr)
+}
+
+/// `cmd /C <script>` convenience wrapper over [`run_container_argv`].
+async fn run_container(
+    profile: &AppContainerProfile,
+    cwd: &std::path::Path,
+    script: &str,
+) -> (ExitInfo, String, String) {
+    run_container_argv(profile, cwd, &["cmd.exe", "/C", script]).await
+}
+
+/// Space-free `%SystemRoot%\System32\<name>` path.
+fn system_tool(name: &str) -> String {
+    let root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
+    std::path::Path::new(&root)
+        .join("System32")
+        .join(name)
+        .display()
+        .to_string()
 }
 
 #[test]
@@ -317,30 +345,57 @@ async fn network_boundary_denies_loopback_connect() {
         return;
     };
 
+    // A granted scope serves as the child's CWD: the container must be able
+    // to start at all there, so a failing connect can only be a network
+    // decision.
+    let root = tempfile::tempdir().expect("tempdir");
+    let scope = root.path().join("scope");
+    std::fs::create_dir_all(&scope).expect("probe scope");
+    grant_access(&scope, &profile).expect("grant container SID on probe scope");
+
+    // curl is spawned *directly* by this process with the container
+    // identity, never through `cmd /C`: a container child asking cmd to
+    // start a second process inside the container was refused with
+    // "Access is denied." (exit 1) on Windows CI, 2026-11-30, while the
+    // parent-side spawn of the same image works.
+    let curl = system_tool("curl.exe");
+    let (info, out, err) = run_container_argv(&profile, &scope, &[&curl, "-s", "--version"]).await;
+    assert_eq!(
+        info.exit_code,
+        Some(0),
+        "curl must run inside the container, otherwise the denial below is meaningless; \
+         stdout={:?} stderr={:?}",
+        one_line(&out),
+        one_line(&err)
+    );
+
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
     let port = listener.local_addr().unwrap().port();
     listener.set_nonblocking(true).unwrap();
 
     // No capability is granted to the container, so the connect must fail.
-    // curl exits 7 (couldn't connect) when blocked; `|| exit 7` keeps any
-    // curl-level failure distinguishable from a successful transfer (0).
-    let script = format!("curl.exe -s -o NUL -m 5 http://127.0.0.1:{port}/ && exit 0 || exit 7");
-    let (info, _, err) = run_container(&profile, &std::env::temp_dir(), &script).await;
-    assert_eq!(
-        info.exit_code,
-        Some(7),
-        "loopback connect from inside the container must fail (curl exit 7); stderr={err:?}"
-    );
+    // curl exits 7 (couldn't connect) when the socket operation is denied.
+    let url = format!("http://127.0.0.1:{port}/");
+    let (info, out, err) =
+        run_container_argv(&profile, &scope, &[&curl, "-s", "-m", "5", &url]).await;
 
-    // Authoritative check: no connection ever reached the listener. On a
-    // broken boundary curl's SYN would be sitting in the accept backlog
-    // even though nothing responded to it.
+    // Authoritative check first: no connection ever reached the listener.
+    // On a broken boundary curl's SYN would be sitting in the accept
+    // backlog even though nothing responded to it.
     std::thread::sleep(Duration::from_millis(200));
     match listener.accept() {
         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
         Ok(_) => panic!("a connection from the AppContainer reached the listener"),
         Err(e) => panic!("listener accept failed unexpectedly: {e}"),
     }
+    assert_eq!(
+        info.exit_code,
+        Some(7),
+        "loopback connect from inside the container must be refused (curl exit 7); \
+         stdout={:?} stderr={:?}",
+        one_line(&out),
+        one_line(&err)
+    );
 }
 
 /// Policy the AppContainer can honor: filesystem + network isolation, no

@@ -652,8 +652,15 @@ impl BoundaryVerification {
 /// with "Access is denied." even though `type` read the same script
 /// (Windows CI, 2026-11-30). Inline relative commands avoid that failure
 /// mode and the command-line quoting layer too (cmd does not follow MSVCRT
-/// quote rules). The network command line is likewise built from a
-/// space-free `System32\curl.exe` path, so no quote layer is involved.
+/// quote rules).
+///
+/// The network half never routes through `cmd`: a container child that
+/// asks cmd to start a second process inside the container was refused
+/// with "Access is denied." (exit 1) on Windows CI, 2026-11-30, while the
+/// same image started by the parent with the container identity runs
+/// fine. `curl.exe` is therefore spawned directly from the space-free
+/// `%SystemRoot%\System32\curl.exe` path (no quote layer, no second hop),
+/// which also keeps its real exit code and stderr observable.
 ///
 /// Each domain reports its own outcome; the probe keeps a dependent
 /// capability unclaimed when that domain failed (fail-closed, §2.4).
@@ -780,57 +787,53 @@ async fn verify_filesystem(
 
     // Positive control first: the same command form and CWD the denial
     // step uses, but writing inside the granted scope.
-    let positive_exit = run_container_child(profile, granted_dir, "echo nsk>ran.tmp").await?;
-    if positive_exit != Some(0) || !marker.exists() {
+    let positive =
+        run_container_child(profile, granted_dir, &["cmd.exe", "/C", "echo nsk>ran.tmp"]).await?;
+    if positive.exit != Some(0) || !marker.exists() {
         return Err(SandboxError::Isolation(format!(
-            "AppContainer child failed to write inside its *granted* scope (exit \
-             {positive_exit:?}) — the probe machinery (grant, cwd or command) is broken, so \
-             the denial result would be meaningless"
+            "AppContainer child failed to write inside its *granted* scope ({}) — the probe \
+             machinery (grant, cwd or command) is broken, so the denial result would be \
+             meaningless",
+            positive.describe()
         )));
     }
 
     // Second control: the same `..`-relative form the denial uses, aimed
     // at a granted sibling. If this fails, `..` resolution (not the
     // boundary) is what the denial would have measured.
-    let sibling_exit = run_container_child(
-        profile,
-        granted_dir,
-        &format!("echo nsk>..\\{granted_sibling_name}\\ran2.tmp"),
-    )
-    .await?;
-    if sibling_exit != Some(0) || !sibling_marker.exists() {
+    let sibling_cmd = format!("echo nsk>..\\{granted_sibling_name}\\ran2.tmp");
+    let sibling =
+        run_container_child(profile, granted_dir, &["cmd.exe", "/C", &sibling_cmd]).await?;
+    if sibling.exit != Some(0) || !sibling_marker.exists() {
         return Err(SandboxError::Isolation(format!(
-            "AppContainer child failed to write into a *granted* sibling through `..` (exit \
-             {sibling_exit:?}) — the probe machinery (grant, cwd or traversal) is broken, so \
-             the denial result would be meaningless"
+            "AppContainer child failed to write into a *granted* sibling through `..` ({}) — \
+             the probe machinery (grant, cwd or traversal) is broken, so the denial result \
+             would be meaningless",
+            sibling.describe()
         )));
     }
 
     // The security assertion: the same write one directory up, into a
     // sibling the container SID was never granted, must be refused.
-    let denied_exit = run_container_child(
-        profile,
-        granted_dir,
-        &format!("echo nsk>..\\{denied_name}\\probe.tmp"),
-    )
-    .await?;
+    let denied_cmd = format!("echo nsk>..\\{denied_name}\\probe.tmp");
+    let denied = run_container_child(profile, granted_dir, &["cmd.exe", "/C", &denied_cmd]).await?;
     let denied_write_happened = denied_target.exists();
 
     if denied_write_happened {
-        return Err(SandboxError::Isolation(
+        return Err(SandboxError::Isolation(format!(
             "AppContainer child wrote outside its granted scope — the isolation boundary is \
-             NOT enforced on this host"
-                .into(),
-        ));
+             NOT enforced on this host ({})",
+            denied.describe()
+        )));
     }
-    match denied_exit {
+    match denied.exit {
         // Exit 0 without a file would mean the write was silently skipped,
         // leaving the probe result ambiguous — refuse to call it verified.
-        Some(0) => Err(SandboxError::Isolation(
+        Some(0) => Err(SandboxError::Isolation(format!(
             "AppContainer child's out-of-scope write reported success (exit 0) but produced \
-             no file — the probe result is ambiguous"
-                .into(),
-        )),
+             no file — the probe result is ambiguous ({})",
+            denied.describe()
+        ))),
         Some(_) => Ok(()),
         None => Err(SandboxError::Isolation(
             "AppContainer child's out-of-scope write exit code is unavailable — the probe \
@@ -840,14 +843,12 @@ async fn verify_filesystem(
     }
 }
 
-/// Space-free `System32\curl.exe` path, or `None` when the host has no curl
-/// (Windows 10 1803+ / Server 2019+ ship it) or its path contains spaces —
-/// the probe never builds a quoted command line for `cmd`.
-fn curl_exe() -> Option<std::path::PathBuf> {
+/// Space-free `%SystemRoot%\System32\<name>` path, or `None` when the host
+/// lacks the tool or its path contains spaces — the probe never builds a
+/// quoted command line for the tools it stages into a container.
+fn system_tool(name: &str) -> Option<std::path::PathBuf> {
     let root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
-    let path = std::path::Path::new(&root)
-        .join("System32")
-        .join("curl.exe");
+    let path = std::path::Path::new(&root).join("System32").join(name);
     let space_free = !path.display().to_string().contains(' ');
     (space_free && path.is_file()).then_some(path)
 }
@@ -858,24 +859,33 @@ async fn verify_network(
     profile: &AppContainerProfile,
     dirs: &ProbeDirs,
 ) -> Result<(), SandboxError> {
-    let curl = curl_exe().map(|p| p.display().to_string()).ok_or_else(|| {
-        SandboxError::Isolation(
-            "curl.exe (System32) is missing or its path contains spaces: the container network \
-             boundary cannot be functionally verified on this host"
-                .into(),
-        )
-    })?;
+    let curl = system_tool("curl.exe")
+        .ok_or_else(|| {
+            SandboxError::Isolation(
+                "curl.exe (System32) is missing or its path contains spaces: the container \
+                 network boundary cannot be functionally verified on this host"
+                    .into(),
+            )
+        })?
+        .display()
+        .to_string();
+    let curl = curl.as_str();
 
     // Positive control: curl itself must run inside the container, so a
     // failing connect is a network decision rather than a missing tool.
-    // Its banner goes to the (untouched) stdout pipe — a few hundred bytes,
-    // far below the pipe buffer, so the child cannot block on it.
-    let control_exit =
-        run_container_child(profile, &dirs.granted, &format!("{curl} -s --version")).await?;
-    if control_exit != Some(0) {
+    // curl is started *directly* by this process with the container
+    // identity — never through `cmd /C`: a container child asking cmd to
+    // start a second process inside the container was refused with
+    // "Access is denied." (exit 1) on Windows CI, 2026-11-30, even for a
+    // tool the container could read. The parent-side spawn of the very
+    // same image works, so the tool's own exit code and stderr stay
+    // observable instead of collapsing into cmd's errorlevel.
+    let control = run_container_child(profile, &dirs.granted, &[curl, "-s", "--version"]).await?;
+    if control.exit != Some(0) {
         return Err(SandboxError::Isolation(format!(
-            "curl.exe could not run inside the container (exit {control_exit:?}); the network \
-             denial result would be meaningless"
+            "curl.exe could not run inside the container ({}); the network denial result \
+             would be meaningless",
+            control.describe()
         )));
     }
 
@@ -889,12 +899,13 @@ async fn verify_network(
         .set_nonblocking(true)
         .map_err(|e| SandboxError::Isolation(format!("probe listener setup failed: {e}")))?;
 
-    // `&& exit 0 || exit 7` turns curl's result into a distinguishable exit
-    // code: 0 = transfer succeeded, 7 = could not connect (denied).
-    let connect_exit = run_container_child(
+    // curl's own exit code carries the decision: 0 = transfer succeeded,
+    // 7 = "couldn't connect" (the socket was refused by the boundary).
+    let url = format!("http://127.0.0.1:{port}/");
+    let connect = run_container_child(
         profile,
         &dirs.granted,
-        &format!("{curl} -s -o NUL -m 5 http://127.0.0.1:{port}/ && exit 0 || exit 7"),
+        &[curl, "-s", "-m", "5", url.as_str()],
     )
     .await?;
 
@@ -905,11 +916,11 @@ async fn verify_network(
     match listener.accept() {
         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
         Ok(_) => {
-            return Err(SandboxError::Isolation(
+            return Err(SandboxError::Isolation(format!(
                 "a connection from the AppContainer reached the loopback listener — the \
-                 network boundary is NOT enforced on this host"
-                    .into(),
-            ));
+                 network boundary is NOT enforced on this host ({})",
+                connect.describe()
+            )));
         }
         Err(e) => {
             return Err(SandboxError::Isolation(format!(
@@ -918,38 +929,96 @@ async fn verify_network(
         }
     }
 
-    match connect_exit {
+    match connect.exit {
         // curl's "couldn't connect to host": the container's socket
         // operation was refused by the isolation boundary.
         Some(7) => Ok(()),
-        Some(0) => Err(SandboxError::Isolation(
+        Some(0) => Err(SandboxError::Isolation(format!(
             "AppContainer child reached the loopback listener and transferred data — the \
-             network boundary is NOT enforced on this host"
-                .into(),
-        )),
-        other => Err(SandboxError::Isolation(format!(
-            "container connect attempt reported exit {other:?} instead of curl's \
-             \"couldn't connect\" (7) — the probe result is ambiguous"
+             network boundary is NOT enforced on this host ({})",
+            connect.describe()
+        ))),
+        _ => Err(SandboxError::Isolation(format!(
+            "container connect attempt did not report curl's \"couldn't connect\" (7) — the \
+             probe result is ambiguous ({})",
+            connect.describe()
         ))),
     }
 }
 
-/// Run one `cmd /C <cmd>` child inside the container with `cwd`.
+/// Exit code and captured output of one container child run.
+struct ChildRun {
+    exit: Option<i32>,
+    stdout: String,
+    stderr: String,
+}
+
+impl ChildRun {
+    /// One-line rendering for diagnostics: exit code plus both streams, so
+    /// a failing probe never reports a bare exit code that could mean
+    /// "denied", "tool broken" or "argument mangled".
+    fn describe(&self) -> String {
+        format!(
+            "exit {:?}, stdout {:?}, stderr {:?}",
+            self.exit,
+            excerpt(&self.stdout),
+            excerpt(&self.stderr)
+        )
+    }
+}
+
+/// Collapse a child stream into one bounded, log-friendly line.
+fn excerpt(s: &str) -> String {
+    const MAX: usize = 200;
+    let flat = s.replace(['\r', '\n', '\t'], " | ");
+    let flat = flat.trim();
+    if flat.chars().count() <= MAX {
+        flat.to_string()
+    } else {
+        let mut out: String = flat.chars().take(MAX).collect();
+        out.push('…');
+        out
+    }
+}
+
+/// Read one parent-side pipe of an already-exited child (bounded) on the
+/// blocking pool: the child and its pipes are gone, so this cannot stall.
+async fn read_pipe(file: std::fs::File) -> String {
+    use std::io::Read;
+
+    let read = tokio::task::spawn_blocking(move || {
+        let mut buf = Vec::new();
+        // Far above any probe output; the cap only guards against a
+        // runaway tool filling memory.
+        let _ = file.take(8 * 1024).read_to_end(&mut buf);
+        String::from_utf8_lossy(&buf).into_owned()
+    });
+    read.await.unwrap_or_default()
+}
+
+/// Run one container child `argv` with `cwd`.
 ///
 /// The child starts suspended; the parent requires its token to report
 /// `TokenIsAppContainer` before the first instruction runs (the child
-/// cannot spoof it), then resumes it, waits and returns its exit code. The
-/// child is resumed and reaped on every path, so a token mismatch cannot
-/// leave a suspended process behind.
+/// cannot spoof it), then resumes it, waits, and returns its exit code
+/// together with what it printed. The child is resumed and reaped on
+/// every path, so a token mismatch cannot leave a suspended process
+/// behind.
 async fn run_container_child(
     profile: &AppContainerProfile,
     cwd: &std::path::Path,
-    cmd: &str,
-) -> Result<Option<i32>, SandboxError> {
+    argv: &[&str],
+) -> Result<ChildRun, SandboxError> {
     use nsk_supervisor::monitor::ChildExit;
     use nsk_supervisor::process::ProcessSpec;
 
-    let mut spec = ProcessSpec::new("cmd.exe").arg("/C").arg(cmd);
+    let (program, args) = argv
+        .split_first()
+        .ok_or_else(|| SandboxError::Isolation("empty container command".into()))?;
+    let mut spec = ProcessSpec::new(*program);
+    for arg in args {
+        spec = spec.arg(*arg);
+    }
     // The granted dir is the child's CWD: probe writes then use plain
     // relative names (no command-line quoting, no batch file).
     spec.cwd = Some(cwd.to_path_buf());
@@ -958,26 +1027,40 @@ async fn run_container_child(
     spec.env = crate::spawn::minimal_child_env();
     spec.creation_flags = crate::CREATE_SUSPENDED;
     let child = crate::spawn::spawn_in_appcontainer(&spec, profile)?;
+    let pid = child.pid;
     // Token fact first (child still suspended — no race with exit).
-    let token_fact = process_token_is_appcontainer(child.pid);
-    let _ = crate::job::resume_process_threads(child.pid);
+    let token_fact = process_token_is_appcontainer(pid);
+    // Probe children take no input: closing our write end turns "waiting
+    // on stdin" into EOF instead of a pipe held open for the child's life.
+    drop(child.stdin);
+    let _ = crate::job::resume_process_threads(pid);
     let waited = tokio::time::timeout(std::time::Duration::from_secs(15), child.exit).await;
+    let exit = match waited {
+        Ok(ChildExit::Exited(info)) => info.exit_code,
+        Ok(ChildExit::WaitFailed(msg)) => {
+            return Err(SandboxError::Isolation(format!(
+                "AppContainer probe child wait failed: {msg}"
+            )));
+        }
+        Err(_) => {
+            return Err(SandboxError::Isolation(
+                "AppContainer probe child did not exit within 15s".into(),
+            ));
+        }
+    };
+    let run = ChildRun {
+        exit,
+        stdout: read_pipe(child.stdout).await,
+        stderr: read_pipe(child.stderr).await,
+    };
     if !token_fact? {
-        return Err(SandboxError::Isolation(
+        return Err(SandboxError::Isolation(format!(
             "child spawned with SECURITY_CAPABILITIES but its token is not an AppContainer \
-             token"
-                .into(),
-        ));
+             token ({})",
+            run.describe()
+        )));
     }
-    match waited {
-        Ok(ChildExit::Exited(info)) => Ok(info.exit_code),
-        Ok(ChildExit::WaitFailed(msg)) => Err(SandboxError::Isolation(format!(
-            "AppContainer probe child wait failed: {msg}"
-        ))),
-        Err(_) => Err(SandboxError::Isolation(
-            "AppContainer probe child did not exit within 15s".into(),
-        )),
-    }
+    Ok(run)
 }
 
 #[cfg(test)]
