@@ -3,7 +3,9 @@
 //! This module owns the token side of reduced-privilege process creation:
 //! duplicating the caller's primary token and deriving a restricted token
 //! with `DISABLE_MAX_PRIVILEGE` (every privilege removed except
-//! `SeChangeNotifyPrivilege`, per the Win32 contract).
+//! `SeChangeNotifyPrivilege`, per the Win32 contract) plus a restricting
+//! SID list (own user/logon SIDs + Everyone/Users/RESTRICTED — see
+//! [`RestrictedSids`]' docs for why both halves matter).
 //!
 //! Process creation *with* the token lives in [`crate::spawn`]
 //! (`CreateProcessAsUserW` + self-managed pipes + handle-inheritance
@@ -13,14 +15,22 @@
 use nsk_core::error::SandboxError;
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
 use windows_sys::Win32::Security::{
-    CreateRestrictedToken, DISABLE_MAX_PRIVILEGE, DuplicateTokenEx, GetTokenInformation,
-    SecurityAnonymous, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_ELEVATION, TOKEN_PRIVILEGES,
-    TOKEN_QUERY, TokenPrimary, TokenPrivileges,
+    AllocateAndInitializeSid, CreateRestrictedToken, DISABLE_MAX_PRIVILEGE, DuplicateTokenEx,
+    FreeSid, GetTokenInformation, SECURITY_NT_AUTHORITY, SECURITY_WORLD_SID_AUTHORITY,
+    SID_AND_ATTRIBUTES, SecurityAnonymous, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_ELEVATION,
+    TOKEN_GROUPS, TOKEN_PRIVILEGES, TOKEN_QUERY, TOKEN_USER, TokenLogonSid, TokenPrimary,
+    TokenPrivileges, TokenUser,
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
 // TokenElevation information class (i32 per the GetTokenInformation ABI).
 const TOKEN_INFO_ELEVATION: i32 = 20;
+
+// Well-known RIDs (not exported by windows-sys).
+const SECURITY_WORLD_RID: u32 = 0; // S-1-1-0 Everyone
+const SECURITY_RESTRICTED_CODE_RID: u32 = 12; // S-1-5-12 RESTRICTED
+const SECURITY_BUILTIN_DOMAIN_RID: u32 = 32; // S-1-5-32 BUILTIN
+const DOMAIN_ALIAS_RID_USERS: u32 = 544; // S-1-5-32-545 Users
 
 /// A restricted primary token derived from the caller's process token.
 #[derive(Debug)]
@@ -69,6 +79,11 @@ impl RestrictedToken {
                 )));
             }
 
+            // The restricting-SID list must be built while the source
+            // token handle is still open (user/logon SIDs are queried
+            // from it).
+            let restricting = RestrictingSids::from_token(current)?;
+
             let mut duplicated: HANDLE = std::ptr::null_mut();
             let rc = DuplicateTokenEx(
                 current,
@@ -94,8 +109,8 @@ impl RestrictedToken {
                 std::ptr::null(),
                 0,
                 std::ptr::null(),
-                0,
-                std::ptr::null(),
+                restricting.attrs.len() as u32,
+                restricting.attrs.as_ptr(),
                 &mut restricted,
             );
             CloseHandle(duplicated);
@@ -209,6 +224,125 @@ impl RestrictedToken {
     /// Raw handle (used by [`crate::spawn`] for `CreateProcessAsUserW`).
     pub fn raw_handle(&self) -> HANDLE {
         self.handle
+    }
+}
+
+/// The restricting-SID list for [`RestrictedToken`] (§11.4): the caller's
+/// own user and logon-session SIDs plus Everyone / BUILTIN\Users /
+/// RESTRICTED — the canonical set that keeps ordinary user-level access
+/// working (own files, system binaries, the window station) while making
+/// the token a *true* restricted token (access checks run a second pass
+/// against this list).
+///
+/// Two reasons this list exists:
+///
+/// * **Defense in depth** — a process running with this token can no
+///   longer exercise group-granted rights beyond the listed SIDs, even
+///   though its privileges are already stripped.
+/// * **CreateProcessAsUser exemption** — the documented exemption from
+///   `SeAssignPrimaryTokenPrivilege` applies to "a restricted version of
+///   the caller's primary token"; a privileges-only token (no restricting
+///   SIDs) is not reliably treated as restricted by that check, which
+///   surfaces as `ERROR_PRIVILEGE_NOT_HELD` (1314) on hosts whose tokens
+///   lack the admin privileges (observed on CI runners).
+struct RestrictingSids {
+    /// Backing buffers for SIDs borrowed from token queries (the SID
+    /// pointers point into these).
+    _query_bufs: Vec<Vec<u8>>,
+    /// SIDs owned via `AllocateAndInitializeSid` (freed in Drop).
+    allocated: Vec<windows_sys::Win32::Security::PSID>,
+    attrs: Vec<SID_AND_ATTRIBUTES>,
+}
+
+impl RestrictingSids {
+    /// Build the list from an open token handle (user + logon-session
+    /// SIDs) plus the well-known SIDs.
+    ///
+    /// # Safety
+    /// `token` must be a valid handle with `TOKEN_QUERY` access.
+    unsafe fn from_token(token: HANDLE) -> Result<Self, SandboxError> {
+        let mut out = Self {
+            _query_bufs: Vec::new(),
+            allocated: Vec::new(),
+            attrs: Vec::new(),
+        };
+
+        // SAFETY: `token` validity is the caller's contract; every query
+        // uses the documented two-call protocol and every returned pointer
+        // is read while its backing buffer is alive.
+        unsafe {
+            // User SID and logon-session SID, queried from the token. Each
+            // returned structure embeds a SID pointer into the query buffer;
+            // the buffers are kept alive in `_query_bufs` (moving the Vec
+            // does not move its heap contents).
+            for class in [TokenUser, TokenLogonSid] {
+                let mut len = 0u32;
+                let _ = GetTokenInformation(token, class, std::ptr::null_mut(), 0, &mut len);
+                if len == 0 {
+                    return Err(SandboxError::Isolation(format!(
+                        "GetTokenInformation({class}) size query failed: {}",
+                        last_error()
+                    )));
+                }
+                let mut buf = vec![0u8; len as usize];
+                let rc = GetTokenInformation(token, class, buf.as_mut_ptr() as _, len, &mut len);
+                if rc == 0 {
+                    return Err(SandboxError::Isolation(format!(
+                        "GetTokenInformation({class}) failed: {}",
+                        last_error()
+                    )));
+                }
+                let sid = if class == TokenUser {
+                    (*(buf.as_ptr() as *const TOKEN_USER)).User.Sid
+                } else {
+                    let groups = &*(buf.as_ptr() as *const TOKEN_GROUPS);
+                    (*groups.Groups.as_ptr()).Sid
+                };
+                out._query_bufs.push(buf);
+                out.attrs.push(SID_AND_ATTRIBUTES {
+                    Sid: sid,
+                    Attributes: 0,
+                });
+            }
+
+            // Well-known SIDs: Everyone, BUILTIN\Users, RESTRICTED.
+            for (authority, count, r0, r1) in [
+                (SECURITY_WORLD_SID_AUTHORITY, 1, SECURITY_WORLD_RID, 0),
+                (
+                    SECURITY_NT_AUTHORITY,
+                    2,
+                    SECURITY_BUILTIN_DOMAIN_RID,
+                    DOMAIN_ALIAS_RID_USERS,
+                ),
+                (SECURITY_NT_AUTHORITY, 1, SECURITY_RESTRICTED_CODE_RID, 0),
+            ] {
+                let mut sid: windows_sys::Win32::Security::PSID = std::ptr::null_mut();
+                let rc =
+                    AllocateAndInitializeSid(&authority, count, r0, r1, 0, 0, 0, 0, 0, 0, &mut sid);
+                if rc == 0 {
+                    return Err(SandboxError::Isolation(format!(
+                        "AllocateAndInitializeSid failed: {}",
+                        last_error()
+                    )));
+                }
+                out.allocated.push(sid);
+                out.attrs.push(SID_AND_ATTRIBUTES {
+                    Sid: sid,
+                    Attributes: 0,
+                });
+            }
+        }
+        Ok(out)
+    }
+}
+
+impl Drop for RestrictingSids {
+    fn drop(&mut self) {
+        for &sid in &self.allocated {
+            // SAFETY: each SID was returned by AllocateAndInitializeSid and
+            // is freed exactly once here.
+            unsafe { FreeSid(sid) };
+        }
     }
 }
 
