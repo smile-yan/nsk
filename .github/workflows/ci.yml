@@ -10,12 +10,15 @@ env:
   # Fast, deterministic dependency resolution.
   CARGO_INCREMENTAL: 0
 
+# NOTE: actions/checkout must stay >= v5 — v4 targets the Node.js 20 runtime,
+# which GitHub runners now force onto Node.js 24 and flag as deprecated.
+
 jobs:
   fmt:
     name: rustfmt
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt
@@ -25,7 +28,7 @@ jobs:
     name: clippy
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -36,7 +39,7 @@ jobs:
     name: tests (linux, full isolation)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Install bubblewrap
@@ -56,7 +59,7 @@ jobs:
     name: tests (macOS, Seatbelt acceptance)
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       # The Linux provider must at least compile on macOS hosts; the probe
@@ -70,7 +73,7 @@ jobs:
     name: tests (windows, Job Objects + AppContainer)
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       # Core + policy + resource crates must run on Windows hosts; the
