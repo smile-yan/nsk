@@ -73,18 +73,29 @@ fn container_spec(script: &str) -> ProcessSpec {
     spec
 }
 
-/// Spawn a container child running `script`, resume it and wait for exit.
-async fn run_container(profile: &AppContainerProfile, script: &str) -> ExitInfo {
+/// Spawn a container child running `script`, resume it, wait for exit and
+/// drain its pipes. Returns (exit info, stdout, stderr) so assertions can
+/// quote what the child actually said — a silent "file absent" is
+/// ambiguous between "denied" and "child broken".
+async fn run_container(profile: &AppContainerProfile, script: &str) -> (ExitInfo, String, String) {
+    use std::io::Read;
     let child = spawn_in_appcontainer(&container_spec(script), profile)
         .expect("AppContainer spawn must succeed once profile creation works");
     nsk_provider_windows::job::resume_process_threads(child.pid).expect("resume container child");
     let waited = tokio::time::timeout(Duration::from_secs(30), child.exit)
         .await
         .expect("container child must exit within 30s");
-    match waited {
+    let info = match waited {
         ChildExit::Exited(info) => info,
         ChildExit::WaitFailed(msg) => panic!("container child wait failed: {msg}"),
-    }
+    };
+    let mut stdout = String::new();
+    let mut stderr = String::new();
+    let mut out_file = child.stdout;
+    let mut err_file = child.stderr;
+    let _ = out_file.read_to_string(&mut stdout);
+    let _ = err_file.read_to_string(&mut stderr);
+    (info, stdout, stderr)
 }
 
 #[test]
@@ -152,7 +163,7 @@ async fn filesystem_boundary_denies_outside_and_allows_granted() {
     // 1. Write outside the granted scope: must be denied. The assertion is
     //    the filesystem state, not cmd's exit-code semantics.
     let denied_target = denied.join("escape.tmp");
-    run_container(
+    let (_, _, denied_err) = run_container(
         &profile,
         &format!("echo nsk> \"{}\"", denied_target.display()),
     )
@@ -162,18 +173,23 @@ async fn filesystem_boundary_denies_outside_and_allows_granted() {
         "AppContainer child wrote {} outside its granted scope — boundary NOT enforced",
         denied_target.display()
     );
+    eprintln!("denied write stderr (expected access denied): {denied_err}");
 
     // 2. Positive control: write inside the granted scope must succeed
     //    (proves the denial above is isolation, not a broken child).
     let granted_target = granted.join("ok.txt");
-    run_container(
+    let (info, out, err) = run_container(
         &profile,
         &format!("echo nsk> \"{}\"", granted_target.display()),
     )
     .await;
-    let content = std::fs::read_to_string(&granted_target).expect(
-        "write inside the granted scope must succeed (positive control for the denial above)",
-    );
+    let content = std::fs::read_to_string(&granted_target).unwrap_or_else(|e| {
+        panic!(
+            "write inside the granted scope must succeed (positive control for the \
+             denial above): {e}; child exit={:?} stdout={out:?} stderr={err:?}",
+            info.exit_code
+        )
+    });
     assert!(content.contains("nsk"));
 }
 
@@ -191,11 +207,11 @@ async fn network_boundary_denies_loopback_connect() {
     // curl exits 7 (couldn't connect) when blocked; `|| exit 7` keeps any
     // curl-level failure distinguishable from a successful transfer (0).
     let script = format!("curl.exe -s -o NUL -m 5 http://127.0.0.1:{port}/ && exit 0 || exit 7");
-    let info = run_container(&profile, &script).await;
+    let (info, _, err) = run_container(&profile, &script).await;
     assert_eq!(
         info.exit_code,
         Some(7),
-        "loopback connect from inside the container must fail (curl exit 7)"
+        "loopback connect from inside the container must fail (curl exit 7); stderr={err:?}"
     );
 
     // Authoritative check: no connection ever reached the listener. On a
