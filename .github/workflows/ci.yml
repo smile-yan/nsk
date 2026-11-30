@@ -67,7 +67,7 @@ jobs:
       - run: cargo build -p nsk-cli
 
   windows-tests:
-    name: tests (windows, Job Objects)
+    name: tests (windows, Job Objects + AppContainer)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -77,4 +77,8 @@ jobs:
       # Windows provider (Job Objects MVP) runs its full acceptance suite.
       - run: cargo test -p nsk-core -p nsk-policy -p nsk-resource -p nsk-workspace -p nsk-provider -p nsk-provider-windows
       - run: cargo test -p nsk-provider-windows --test job_windows -- --test-threads=1
+      # §11.5: the AppContainer isolation boundary is asserted by real
+      # security tests (token facts, file write denial/grant, loopback
+      # network denial) before any capability may be claimed.
+      - run: cargo test -p nsk-provider-windows --test appcontainer_windows -- --test-threads=1
       - run: cargo build --workspace
