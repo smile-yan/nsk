@@ -53,8 +53,9 @@
    继承白名单，探针经真实受限 spawn 功能验证后 privilege_dropping 报
    Available）。AppContainer profile 创建 + 真实安全验证已完成
    （2026-11-30，§11.5：SECURITY_CAPABILITIES 容器 spawn，探针断言
-   子进程令牌 TokenIsAppContainer 且越权写被拒绝；appcontainer_windows
-   CI 套件另断言授权写允许 + loopback 连接拒绝）；fs/network 隔离的
+   子进程令牌 TokenIsAppContainer、授权目录写成功（阳性对照）且越权
+   写被拒绝；appcontainer_windows CI 套件另断言 loopback 连接拒绝）；
+   fs/network 隔离的
    策略接线（能力报告 + 策略执行）为后续项，接线前保持 fail-closed。
 6. macOS：sandbox-exec 已被 Apple 废弃（PoC 级边界，探针功能验证）；
    读路径无法按路径收敛（`deny_host_paths` fail-closed）；内存/进程数

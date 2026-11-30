@@ -27,10 +27,11 @@
       `spawn.rs` 重构出统一 `spawn_inner` 并新增
       `spawn_in_appcontainer`(PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
       空 capability 列表)。§11.5 真实安全验证双层落地:探针每次探测
-      创建一次性 profile、挂起态 spawn 容器子进程,父进程查询子令牌
-      TokenIsAppContainer 并要求越权写被拒;`appcontainer_windows` CI
-      套件另断言 profile 生命周期/SID 稳定性、授权目录写成功(阳性
-      对照)、loopback 连接被拒(curl 退出码 + 监听器零连接双断言)。
+      创建一次性 profile、挂起态 spawn 容器子进程(以授权目录为 CWD、
+      相对文件名写入,避免批处理与引号层),父进程查询子令牌
+      TokenIsAppContainer,先要求授权目录写成功(阳性对照)再要求越界
+      写被拒;`appcontainer_windows` CI 套件另断言 profile 生命周期/
+      SID 稳定性、loopback 连接被拒(curl 退出码 + 监听器零连接双断言)。
       fs/network 隔离策略接线完成前,能力报告保持 `Unsupported`
       (fail-closed)。
 - [ ] **fs/network 隔离落地**:AppContainer 边界已验证(上一条),接入

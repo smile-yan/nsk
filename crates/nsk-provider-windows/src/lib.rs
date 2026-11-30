@@ -476,6 +476,19 @@ mod tests {
                 "diagnostics: {:#?}",
                 caps.diagnostics
             );
+            // §11.5: the AppContainer boundary verification must actually
+            // pass on a healthy host. It is reported as a diagnostic only —
+            // the isolation capability fields stay Unsupported until the
+            // verified boundary is wired into policy enforcement.
+            assert!(
+                caps.diagnostics.iter().any(|d| {
+                    d.code == nsk_core::diagnostic::codes::CAPABILITY_VERIFIED
+                        && d.message
+                            .contains("AppContainer security verification passed")
+                }),
+                "AppContainer boundary verification did not pass; diagnostics: {:#?}",
+                caps.diagnostics
+            );
         } else {
             assert_eq!(caps.resources.job_objects, CapabilityStatus::Unsupported);
         }

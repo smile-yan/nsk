@@ -534,14 +534,25 @@ pub fn grant_access(
 /// Steps, all through the real machinery (never simulated):
 ///
 /// 1. create a throwaway profile (unique per caller process),
-/// 2. spawn a *suspended* `cmd` child inside the container via
-///    [`crate::spawn::spawn_in_appcontainer`],
-/// 3. while suspended, require the child's token to report
-///    `TokenIsAppContainer` (queried by the parent — the child cannot
-///    spoof it),
-/// 4. resume it into an attempted write under a fresh user-owned directory
-///    that grants neither the container SID nor ALL APPLICATION PACKAGES,
-/// 5. require the write to be denied (the file must not exist afterwards).
+/// 2. create a granted scope (fresh user-owned directory that receives
+///    [`grant_access`]) and a denied scope (sibling directory that
+///    receives nothing),
+/// 3. spawn a *suspended* `cmd` child with the granted scope as its CWD
+///    and have it write a marker with a relative file name — the positive
+///    control; while suspended the parent queries its token and requires
+///    `TokenIsAppContainer` (the child cannot spoof it),
+/// 4. require the marker to exist (otherwise the machinery is broken and
+///    a missing out-of-scope file would mean nothing),
+/// 5. spawn a second child the same way and have it attempt the same
+///    write one directory up, into the denied scope; require the file to
+///    be absent and the child to report a non-zero exit.
+///
+/// Inline `cmd /C` commands with the CWD under test are used instead of a
+/// batch script: a batch file in the granted scope was readable via `type`
+/// yet `cmd /C <script.bat>` still exited 1 with "Access is denied."
+/// (Windows CI, 2026-11-30), so the refusal is cmd's batch execution
+/// itself. Relative names also avoid the command-line quoting layer (cmd
+/// does not follow MSVCRT quote rules).
 ///
 /// Any failure is returned honestly; the caller reports the boundary as
 /// unverified and keeps every dependent capability `Unsupported`
@@ -561,9 +572,6 @@ pub async fn verify_appcontainer_spawn() -> Result<(), SandboxError> {
 }
 
 async fn verify_inner(profile: &AppContainerProfile) -> Result<(), SandboxError> {
-    use nsk_supervisor::monitor::ChildExit;
-    use nsk_supervisor::process::ProcessSpec;
-
     let unique = format!(
         "{}-{}",
         std::process::id(),
@@ -574,21 +582,17 @@ async fn verify_inner(profile: &AppContainerProfile) -> Result<(), SandboxError>
     // neither this container SID nor ALL APPLICATION PACKAGES — the
     // container write must be denied.
     let denied_dir = std::env::temp_dir().join(format!("nsk-ac-probe-denied-{unique}"));
+    let denied_name = denied_dir
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
     std::fs::create_dir_all(&denied_dir).map_err(|e| {
         SandboxError::Isolation(format!("probe dir {} unusable: {e}", denied_dir.display()))
     })?;
-    let denied_target = denied_dir.join("probe.tmp");
 
-    // The granted scope: holds the batch script (the container must be
-    // able to read it) and the positive-control marker. The script runs
-    // both writes so a single child proves the granted write works *and*
-    // the out-of-scope write is denied — "file absent" alone would be
-    // ambiguous between "denied" and "child never really tried".
-    //
-    // A batch file (not `cmd /C <inline>`) because cmd does not follow
-    // MSVCRT quote rules: quotes nested through the command-line quoting
-    // layer reach cmd as literal backslashes and the redirect fails with
-    // a *syntax* error, silently voiding the denial assertion.
+    // The granted scope: the child's CWD and the target of the positive
+    // control write. A grant the child provably uses is what makes the
+    // out-of-scope denial below meaningful.
     let granted_dir = std::env::temp_dir().join(format!("nsk-ac-probe-granted-{unique}"));
     let cleanup = |dirs: &[&std::path::PathBuf]| {
         for d in dirs {
@@ -606,44 +610,96 @@ async fn verify_inner(profile: &AppContainerProfile) -> Result<(), SandboxError>
         cleanup(&[&denied_dir, &granted_dir]);
         return Err(e);
     }
+
     let marker = granted_dir.join("ran.tmp");
-    let script = granted_dir.join("probe.bat");
-    let script_body = format!(
-        "@echo nsk> \"{}\"\r\n@echo nsk> \"{}\"\r\n",
-        marker.display(),
-        denied_target.display()
-    );
-    if let Err(e) = std::fs::write(&script, &script_body) {
+    let denied_target = denied_dir.join("probe.tmp");
+
+    // Positive control first: the same command form and CWD the denial
+    // step uses, but writing inside the granted scope.
+    if let Err(e) = run_container_child(profile, &granted_dir, "echo nsk>ran.tmp").await {
         cleanup(&[&denied_dir, &granted_dir]);
-        return Err(SandboxError::Isolation(format!(
-            "probe script {} unusable: {e}",
-            script.display()
-        )));
+        return Err(e);
+    }
+    if !marker.exists() {
+        cleanup(&[&denied_dir, &granted_dir]);
+        return Err(SandboxError::Isolation(
+            "AppContainer child failed to write inside its *granted* scope — the probe \
+             machinery (grant, cwd or command) is broken, so the denial result would be \
+             meaningless"
+                .into(),
+        ));
     }
 
-    let mut spec = ProcessSpec::new("cmd.exe")
-        .arg("/C")
-        .arg(script.display().to_string());
-    // CreateProcess rejects a custom environment block without SystemRoot
-    // (ERROR_ENVVAR_NOT_FOUND, 203) — even for a trivial probe child.
-    spec.env = crate::spawn::minimal_child_env();
-    spec.creation_flags = crate::CREATE_SUSPENDED;
-    let child = match crate::spawn::spawn_in_appcontainer(&spec, profile) {
-        Ok(child) => child,
+    // The security assertion: the same write one directory up, into a
+    // sibling the container SID was never granted, must be refused.
+    let denied_exit = match run_container_child(
+        profile,
+        &granted_dir,
+        &format!("echo nsk>..\\{denied_name}\\probe.tmp"),
+    )
+    .await
+    {
+        Ok(code) => code,
         Err(e) => {
             cleanup(&[&denied_dir, &granted_dir]);
             return Err(e);
         }
     };
+    let denied_write_happened = denied_target.exists();
+    cleanup(&[&denied_dir, &granted_dir]);
 
+    if denied_write_happened {
+        return Err(SandboxError::Isolation(
+            "AppContainer child wrote outside its granted scope — the isolation boundary is \
+             NOT enforced on this host"
+                .into(),
+        ));
+    }
+    match denied_exit {
+        // Exit 0 without a file would mean the write was silently skipped,
+        // leaving the probe result ambiguous — refuse to call it verified.
+        Some(0) => Err(SandboxError::Isolation(
+            "AppContainer child's out-of-scope write reported success (exit 0) but produced \
+             no file — the probe result is ambiguous"
+                .into(),
+        )),
+        Some(_) => Ok(()),
+        None => Err(SandboxError::Isolation(
+            "AppContainer child's out-of-scope write exit code is unavailable — the probe \
+             result is ambiguous"
+                .into(),
+        )),
+    }
+}
+
+/// Run one `cmd /C <cmd>` child inside the container with `cwd`.
+///
+/// The child starts suspended; the parent requires its token to report
+/// `TokenIsAppContainer` before the first instruction runs (the child
+/// cannot spoof it), then resumes it, waits and returns its exit code. The
+/// child is resumed and reaped on every path, so a token mismatch cannot
+/// leave a suspended process behind.
+async fn run_container_child(
+    profile: &AppContainerProfile,
+    cwd: &std::path::Path,
+    cmd: &str,
+) -> Result<Option<i32>, SandboxError> {
+    use nsk_supervisor::monitor::ChildExit;
+    use nsk_supervisor::process::ProcessSpec;
+
+    let mut spec = ProcessSpec::new("cmd.exe").arg("/C").arg(cmd);
+    // The granted dir is the child's CWD: probe writes then use plain
+    // relative names (no command-line quoting, no batch file).
+    spec.cwd = Some(cwd.to_path_buf());
+    // CreateProcess rejects a custom environment block without SystemRoot
+    // (ERROR_ENVVAR_NOT_FOUND, 203) — even for a trivial probe child.
+    spec.env = crate::spawn::minimal_child_env();
+    spec.creation_flags = crate::CREATE_SUSPENDED;
+    let child = crate::spawn::spawn_in_appcontainer(&spec, profile)?;
     // Token fact first (child still suspended — no race with exit).
     let token_fact = process_token_is_appcontainer(child.pid);
     let _ = crate::job::resume_process_threads(child.pid);
     let waited = tokio::time::timeout(std::time::Duration::from_secs(15), child.exit).await;
-    let marker_written = marker.exists();
-    let denied_write_happened = denied_target.exists();
-    cleanup(&[&denied_dir, &granted_dir]);
-
     if !token_fact? {
         return Err(SandboxError::Isolation(
             "child spawned with SECURITY_CAPABILITIES but its token is not an AppContainer \
@@ -652,36 +708,14 @@ async fn verify_inner(profile: &AppContainerProfile) -> Result<(), SandboxError>
         ));
     }
     match waited {
-        // Any exit code is acceptable: cmd's exit semantics for a failed
-        // redirect are not the assertion — the filesystem state is.
-        Ok(ChildExit::Exited(_)) => {}
-        Ok(ChildExit::WaitFailed(msg)) => {
-            return Err(SandboxError::Isolation(format!(
-                "AppContainer probe child wait failed: {msg}"
-            )));
-        }
-        Err(_) => {
-            return Err(SandboxError::Isolation(
-                "AppContainer probe child did not exit within 15s".into(),
-            ));
-        }
+        Ok(ChildExit::Exited(info)) => Ok(info.exit_code),
+        Ok(ChildExit::WaitFailed(msg)) => Err(SandboxError::Isolation(format!(
+            "AppContainer probe child wait failed: {msg}"
+        ))),
+        Err(_) => Err(SandboxError::Isolation(
+            "AppContainer probe child did not exit within 15s".into(),
+        )),
     }
-    if !marker_written {
-        return Err(SandboxError::Isolation(
-            "AppContainer child failed to write inside its *granted* scope — the probe \
-             machinery (grant or script) is broken, so the denial result would be \
-             meaningless"
-                .into(),
-        ));
-    }
-    if denied_write_happened {
-        return Err(SandboxError::Isolation(
-            "AppContainer child wrote outside its granted scope — the isolation boundary is \
-             NOT enforced on this host"
-                .into(),
-        ));
-    }
-    Ok(())
 }
 
 #[cfg(test)]

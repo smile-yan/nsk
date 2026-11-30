@@ -39,10 +39,11 @@ namespace / cgroups / POSIX rlimits，按 §11 要求独立设计安全边界：
   CREATE_SUSPENDED 契约（`spawn.rs` 统一 `spawn_inner`）。
   `grant_access` 向目标路径既有 DACL **追加**容器 SID 允许 ACE（绝不
   整体替换）。§11.5 要求隔离边界必须经真实安全测试确认：探针每次
-  探测即创建一次性 profile、以挂起态 spawn 容器子进程，由**父进程**
-  查询子令牌 TokenIsAppContainer（子进程无法伪造）并要求越权写被拒；
-  `appcontainer_windows` CI 套件另断言授权目录写入成功（阳性对照）
-  与 loopback 连接被拒（监听器零连接）。验证失败仅如实记录诊断，
+  探测即创建一次性 profile、以挂起态 spawn 容器子进程（以授权目录为
+  CWD、相对文件名写入，避免批处理与引号层），由**父进程**查询子令牌
+  TokenIsAppContainer（子进程无法伪造），先要求授权目录写入成功
+  （阳性对照）再要求越界写被拒；`appcontainer_windows` CI 套件另断言
+  loopback 连接被拒（监听器零连接）。验证失败仅如实记录诊断，
   fs/network 隔离能力在策略接线前保持 Unsupported（fail-closed）。
 - **限制翻译**（`limits.rs`，跨平台单测）：memory →
   `JOB_OBJECT_LIMIT_PROCESS_MEMORY | JOB_OBJECT_LIMIT_JOB_MEMORY`

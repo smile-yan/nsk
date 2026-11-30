@@ -67,7 +67,9 @@ fn one_line(s: &str) -> String {
     s.replace(['\r', '\n', '\t'], " | ")
 }
 
-/// Temporary diagnostic: dump a path's DACL + integrity label inline.
+/// Dump a path's DACL + integrity label. Only visible when the test fails
+/// (the harness captures output of passing tests), which is exactly when
+/// someone needs to know what the grant actually wrote to disk.
 fn dump_acl(tag: &str, path: &std::path::Path) {
     let text = match std::process::Command::new("icacls").arg(path).output() {
         Ok(o) => format!(
@@ -86,8 +88,13 @@ fn dump_acl(tag: &str, path: &std::path::Path) {
 /// vacuous-assertion failure mode this suite exists to avoid). The
 /// captured output is printed either way so a failure report shows what
 /// the child actually said.
-async fn ac_ok(profile: &AppContainerProfile, tag: &str, cmd: &str) -> (String, String) {
-    let (info, out, err) = run_container(profile, cmd).await;
+async fn ac_ok(
+    profile: &AppContainerProfile,
+    cwd: &std::path::Path,
+    tag: &str,
+    cmd: &str,
+) -> (String, String) {
+    let (info, out, err) = run_container(profile, cwd, cmd).await;
     eprintln!(
         "ACDIAG[step:{tag}] exit={:?} stdout={:?} stderr={:?}",
         info.exit_code,
@@ -105,8 +112,16 @@ async fn ac_ok(profile: &AppContainerProfile, tag: &str, cmd: &str) -> (String, 
     (out, err)
 }
 
-fn container_spec(script: &str) -> ProcessSpec {
+fn container_spec(cwd: &std::path::Path, script: &str) -> ProcessSpec {
     let mut spec = ProcessSpec::new("cmd.exe").arg("/C").arg(script);
+    // The child runs with the directory under test as its CWD and uses
+    // plain relative names, so no command line carries a quoted path (cmd
+    // does not follow MSVCRT quote rules) and no batch file is involved. A
+    // batch script in the granted dir was readable via `type` yet
+    // `cmd /C <script.bat>` still exited 1 with "Access is denied."
+    // (Windows CI, 2026-11-30), so the refusal is cmd's batch execution
+    // itself; driving inline commands sidesteps it entirely.
+    spec.cwd = Some(cwd.to_path_buf());
     // CreateProcess rejects a custom environment block without SystemRoot
     // (ERROR_ENVVAR_NOT_FOUND, 203).
     spec.env = nsk_provider_windows::spawn::minimal_child_env();
@@ -120,9 +135,13 @@ fn container_spec(script: &str) -> ProcessSpec {
 /// drain its pipes. Returns (exit info, stdout, stderr) so assertions can
 /// quote what the child actually said — a silent "file absent" is
 /// ambiguous between "denied" and "child broken".
-async fn run_container(profile: &AppContainerProfile, script: &str) -> (ExitInfo, String, String) {
+async fn run_container(
+    profile: &AppContainerProfile,
+    cwd: &std::path::Path,
+    script: &str,
+) -> (ExitInfo, String, String) {
     use std::io::Read;
-    let child = spawn_in_appcontainer(&container_spec(script), profile)
+    let child = spawn_in_appcontainer(&container_spec(cwd, script), profile)
         .expect("AppContainer spawn must succeed once profile creation works");
     nsk_provider_windows::job::resume_process_threads(child.pid).expect("resume container child");
     let waited = tokio::time::timeout(Duration::from_secs(30), child.exit)
@@ -171,7 +190,8 @@ async fn container_child_token_is_appcontainer() {
     let facts = nsk_provider_windows::appcontainer::detect().expect("detect");
     assert!(!facts.in_appcontainer);
 
-    let child = spawn_in_appcontainer(&container_spec("exit 0"), &profile).expect("spawn");
+    let child = spawn_in_appcontainer(&container_spec(&std::env::temp_dir(), "exit 0"), &profile)
+        .expect("spawn");
     // The child is still suspended: the token fact cannot race with exit.
     let is_ac = process_token_is_appcontainer(child.pid).expect("token query");
     nsk_provider_windows::job::resume_process_threads(child.pid).expect("resume");
@@ -203,88 +223,57 @@ async fn filesystem_boundary_denies_outside_and_allows_granted() {
     // mandatory label) even the owning user's files are unreachable from
     // inside the container.
     grant_access(&granted, &profile).expect("grant container SID on granted dir");
-
-    // Diagnostic: dump the resulting ACL + integrity label so CI failures
-    // show whether the grant actually landed on disk.
-    dump_acl("tempdir", root.path());
     dump_acl("granted", &granted);
 
-    // One batch script performs both writes. A batch file (not
-    // `cmd /C <inline>`) because cmd does not follow MSVCRT quote rules —
-    // quotes nested through the command-line quoting layer reach cmd as
-    // literal backslashes and the redirect fails with a *syntax* error,
-    // silently voiding the denial assertion. The script itself lives in
-    // the granted dir so the container can read it.
-    //
-    // Three distinct markers: `ok.txt` is the direct-write positive
-    // control, `ran.txt` proves the batch itself executed (so the absent
-    // `escape.tmp` cannot be "the script never ran"), and `escape.tmp` is
-    // the out-of-scope write that must be denied.
+    // The child runs with the granted dir as its CWD and writes with
+    // plain relative names: no quoted path ever reaches cmd (which does
+    // not follow MSVCRT quote rules) and no batch file is involved.
     let ok_marker = granted.join("ok.txt");
-    let ran_marker = granted.join("ran.txt");
     let denied_target = denied.join("escape.tmp");
-    let script = granted.join("write.bat");
-    std::fs::write(
-        &script,
-        format!(
-            "@echo nsk> \"{}\"\r\n@echo nsk> \"{}\"\r\n",
-            ran_marker.display(),
-            denied_target.display()
-        ),
-    )
-    .unwrap();
+    let denied_rel = format!(
+        "..\\{}\\escape.tmp",
+        denied.file_name().unwrap().to_string_lossy()
+    );
 
-    // Diagnostic: what did the script file itself inherit?
-    dump_acl("script", &script);
-
-    // Controls, each hard-asserted so the denial below cannot pass
-    // vacuously:
-    // 0. the container can read a system file at all (spawn + pipes work);
-    // 1. it can read the batch script from the granted scope — the
-    //    inherited grant reaches files created after `grant_access`;
-    // 2. it can write a file into the granted scope (positive control).
+    // Control 1: the container can read a system file at all — spawn,
+    // pipes and cmd startup work.
     ac_ok(
         &profile,
+        &granted,
         "read-system",
         "type %SystemRoot%\\System32\\drivers\\etc\\hosts",
     )
     .await;
-    ac_ok(
-        &profile,
-        "read-script",
-        &format!("type {}", script.display()),
-    )
-    .await;
-    ac_ok(
-        &profile,
-        "write-direct",
-        &format!("echo nsk>{}", ok_marker.display()),
-    )
-    .await;
+
+    // Control 2 (positive control): the exact command form the denial
+    // test uses, but inside the granted scope, must succeed. Without this
+    // the denial below would be indistinguishable from a broken child.
+    ac_ok(&profile, &granted, "write-granted", "echo nsk>ok.txt").await;
     let content = std::fs::read_to_string(&ok_marker)
-        .unwrap_or_else(|e| panic!("direct write control created no readable file: {e}"));
+        .unwrap_or_else(|e| panic!("write control produced no readable file: {e}"));
     assert!(content.contains("nsk"));
 
-    let (info, out, err) = run_container(&profile, &script.display().to_string()).await;
-
-    // The batch must have executed: without `ran.txt` the absence of the
-    // denied target below proves nothing ("script never ran" would look
-    // identical to "boundary enforced").
+    // The security assertion: the same write one directory up — a sibling
+    // the container SID was never granted — must be denied. `write-granted`
+    // proved the command form and CWD resolution work, so an absent file
+    // here is an access denial, not a mistyped path.
+    let (info, out, err) =
+        run_container(&profile, &granted, &format!("echo nsk>{denied_rel}")).await;
     assert!(
-        ran_marker.exists(),
-        "container child did not execute the batch script — the denial assertion below \
-         would be vacuous; exit={:?} stdout={:?} stderr={:?}",
+        !denied_target.exists(),
+        "AppContainer child wrote {} outside its granted scope — boundary NOT enforced; \
+         exit={:?} stderr={:?}",
+        denied_target.display(),
+        info.exit_code,
+        one_line(&err)
+    );
+    assert!(
+        matches!(info.exit_code, Some(code) if code != 0),
+        "the refused write must report a non-zero exit, not be silently skipped; \
+         exit={:?} stdout={:?} stderr={:?}",
         info.exit_code,
         one_line(&out),
         one_line(&err)
-    );
-
-    // The security assertion: the out-of-scope write must be denied. The
-    // filesystem state is the assertion, not cmd's exit-code semantics.
-    assert!(
-        !denied_target.exists(),
-        "AppContainer child wrote {} outside its granted scope — boundary NOT enforced",
-        denied_target.display()
     );
 }
 
@@ -302,7 +291,7 @@ async fn network_boundary_denies_loopback_connect() {
     // curl exits 7 (couldn't connect) when blocked; `|| exit 7` keeps any
     // curl-level failure distinguishable from a successful transfer (0).
     let script = format!("curl.exe -s -o NUL -m 5 http://127.0.0.1:{port}/ && exit 0 || exit 7");
-    let (info, _, err) = run_container(&profile, &script).await;
+    let (info, _, err) = run_container(&profile, &std::env::temp_dir(), &script).await;
     assert_eq!(
         info.exit_code,
         Some(7),
