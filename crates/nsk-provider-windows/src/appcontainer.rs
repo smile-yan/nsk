@@ -322,13 +322,23 @@ impl Drop for AppContainerProfile {
 }
 
 /// Grant the profile's AppContainer SID read/write/execute access to
-/// `path` by appending an allow ACE to its **existing** DACL (never
-/// replacing it, so existing principals keep their access).
+/// `path`:
 ///
-/// AppContainer access checks are conjunctive: the caller's normal identity
-/// check *and* a second check against the container SID + capabilities must
-/// both pass. Without this grant a container child is denied even on paths
-/// its user owns — which is exactly what the security verification asserts.
+/// 1. an allow ACE appended to the path's **existing** DACL (never
+///    replacing it, so existing principals keep their access), and
+/// 2. a **Low mandatory-integrity label** (inheritable, no-write-up
+///    policy) on the path.
+///
+/// Both halves are required for a container child to write here.
+/// AppContainer access checks are conjunctive — the caller's normal
+/// identity check *and* a second check against the container SID +
+/// capabilities must both pass — so without the ACE the child is denied
+/// even on paths its user owns (which is exactly what the security
+/// verification asserts). And container processes run at Low integrity,
+/// where the default mandatory policy blocks writes to the Medium-IL
+/// objects a fresh directory is, regardless of the DACL. Lowering the
+/// label of an object we own needs no `SeRelabelPrivilege` (that right
+/// only gates raising labels above the caller's own level).
 ///
 /// # Errors
 /// Win32 failures from the `Get/SetNamedSecurityInfo` / ACL protocol.
@@ -342,12 +352,18 @@ pub fn grant_access(
         GetNamedSecurityInfoW, SE_FILE_OBJECT, SetNamedSecurityInfoW,
     };
     use windows_sys::Win32::Security::{
-        ACCESS_ALLOWED_ACE, ACL, ACL_REVISION, AddAccessAllowedAceEx, AddAce,
-        DACL_SECURITY_INFORMATION, GetAce, GetLengthSid, InitializeAcl, PSECURITY_DESCRIPTOR,
+        ACCESS_ALLOWED_ACE, ACL, ACL_REVISION, AddAccessAllowedAceEx, AddAce, AddMandatoryAce,
+        AllocateAndInitializeSid, DACL_SECURITY_INFORMATION, FreeSid, GetAce, GetLengthSid,
+        InitializeAcl, LABEL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+        SECURITY_MANDATORY_LABEL_AUTHORITY,
     };
 
     const OBJECT_INHERIT_ACE: u32 = 0x1;
     const CONTAINER_INHERIT_ACE: u32 = 0x2;
+    // SECURITY_MANDATORY_LOW_RID / SYSTEM_MANDATORY_LABEL_NO_WRITE_UP are
+    // not exported by windows-sys.
+    const SECURITY_MANDATORY_LOW_RID: u32 = 0x1000;
+    const SYSTEM_MANDATORY_LABEL_NO_WRITE_UP: u32 = 0x1;
 
     fn acl_err(context: &str, rc: u32) -> SandboxError {
         SandboxError::Isolation(format!("{context} failed: Win32 error {rc}"))
@@ -441,6 +457,72 @@ pub fn grant_access(
         );
         if rc != 0 {
             return Err(acl_err("SetNamedSecurityInfoW", rc));
+        }
+
+        // Second half of the grant: a Low mandatory-integrity label so the
+        // (Low IL) container child passes the no-write-up mandatory check
+        // that sits in front of the DACL. Fresh directories carry the
+        // default Medium label, which would deny the write even with the
+        // ACE above.
+        let mut low_sid: windows_sys::Win32::Security::PSID = std::ptr::null_mut();
+        if AllocateAndInitializeSid(
+            &SECURITY_MANDATORY_LABEL_AUTHORITY,
+            1,
+            SECURITY_MANDATORY_LOW_RID,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            &mut low_sid,
+        ) == 0
+        {
+            return Err(acl_err(
+                "AllocateAndInitializeSid(low label)",
+                crate::token::last_error(),
+            ));
+        }
+        struct SidGuard(windows_sys::Win32::Security::PSID);
+        impl Drop for SidGuard {
+            fn drop(&mut self) {
+                // SAFETY: AllocateAndInitializeSid hands ownership to us.
+                unsafe { FreeSid(self.0) };
+            }
+        }
+        let _low_guard = SidGuard(low_sid);
+
+        // A SACL holding exactly one mandatory-label ACE; fresh user
+        // directories carry no explicit SACL, so replacing it loses
+        // nothing.
+        let mut sacl_buf =
+            vec![0u8; std::mem::size_of::<ACL>() + std::mem::size_of::<ACCESS_ALLOWED_ACE>() + 32];
+        let sacl = sacl_buf.as_mut_ptr() as *mut ACL;
+        if InitializeAcl(sacl, sacl_buf.len() as u32, ACL_REVISION) == 0 {
+            return Err(acl_err("InitializeAcl(sacl)", crate::token::last_error()));
+        }
+        if AddMandatoryAce(
+            sacl,
+            ACL_REVISION,
+            CONTAINER_INHERIT_ACE | OBJECT_INHERIT_ACE,
+            SYSTEM_MANDATORY_LABEL_NO_WRITE_UP,
+            low_sid,
+        ) == 0
+        {
+            return Err(acl_err("AddMandatoryAce", crate::token::last_error()));
+        }
+        let rc = SetNamedSecurityInfoW(
+            wide_path.as_ptr(),
+            SE_FILE_OBJECT,
+            LABEL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            sacl,
+        );
+        if rc != 0 {
+            return Err(acl_err("SetNamedSecurityInfoW(label)", rc));
         }
         Ok(())
     }
