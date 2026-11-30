@@ -14,8 +14,8 @@ use nsk_core::error::SandboxError;
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
 use windows_sys::Win32::Security::{
     CreateRestrictedToken, DISABLE_MAX_PRIVILEGE, DuplicateTokenEx, GetTokenInformation,
-    SecurityAnonymous, TOKEN_DUPLICATE, TOKEN_ELEVATION, TOKEN_PRIVILEGES, TOKEN_QUERY,
-    TokenPrimary, TokenPrivileges,
+    SecurityAnonymous, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_ELEVATION, TOKEN_PRIVILEGES,
+    TOKEN_QUERY, TokenPrimary, TokenPrivileges,
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
@@ -92,7 +92,33 @@ impl RestrictedToken {
                     last_error()
                 )));
             }
-            Ok(Self { handle: restricted })
+
+            // CreateRestrictedToken's output handle access mask is
+            // underspecified (observed to mirror the *source* handle,
+            // which lacks TOKEN_ASSIGN_PRIMARY). CreateProcessAsUserW
+            // checks TOKEN_ASSIGN_PRIMARY on the token handle and fails
+            // with ERROR_ACCESS_DENIED (5) without it, so re-duplicate
+            // with the exact mask the spawn path needs instead of relying
+            // on undocumented inheritance.
+            let mut spawn_ready: HANDLE = std::ptr::null_mut();
+            let rc = DuplicateTokenEx(
+                restricted,
+                TOKEN_ASSIGN_PRIMARY | TOKEN_DUPLICATE | TOKEN_QUERY,
+                std::ptr::null_mut(),
+                SecurityAnonymous,
+                TokenPrimary,
+                &mut spawn_ready,
+            );
+            CloseHandle(restricted);
+            if rc == 0 {
+                return Err(SandboxError::Isolation(format!(
+                    "DuplicateTokenEx(spawn-ready) failed: {}",
+                    last_error()
+                )));
+            }
+            Ok(Self {
+                handle: spawn_ready,
+            })
         }
     }
 
