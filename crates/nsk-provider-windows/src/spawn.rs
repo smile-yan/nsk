@@ -370,15 +370,29 @@ fn spawn_inner(
 }
 
 /// Minimal environment for probe/test children spawned through this
-/// module. `CreateProcess*` rejects a custom environment block without
-/// `SystemRoot` (`ERROR_ENVVAR_NOT_FOUND`, 203), so even the most trivial
-/// verification child needs these — values come from the host environment
-/// (never the whole host env, §5.4) with documented fallbacks.
+/// module. Two Win32 contract details force this exact set:
+///
+/// * `CreateProcess*` rejects a custom environment block without
+///   `SystemRoot` (`ERROR_ENVVAR_NOT_FOUND`, 203);
+/// * AppContainer creation (`PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES`)
+///   expands `LOCALAPPDATA`/`USERPROFILE` **from the child's block** to
+///   build the container's private storage paths — a block without them
+///   fails with 203 as well (Windows rewrites the values into the
+///   container's `Packages\…\AC` folders for the child).
+///
+/// Values come from the host environment (never the whole host env, §5.4)
+/// with documented fallbacks.
 pub fn minimal_child_env() -> Vec<(String, String)> {
     let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
+    let host = |key: &str, fallback: String| std::env::var(key).unwrap_or(fallback);
+    let user_profile = host("USERPROFILE", "C:\\Users\\Default".into());
+    let local_app_data = host("LOCALAPPDATA", format!("{user_profile}\\AppData\\Local"));
+    let app_data = host("APPDATA", format!("{user_profile}\\AppData\\Roaming"));
+    let temp = host("TEMP", format!("{user_profile}\\AppData\\Local\\Temp"));
     vec![
         ("SystemRoot".into(), system_root.clone()),
         ("windir".into(), system_root.clone()),
+        ("SystemDrive".into(), host("SystemDrive", "C:".into())),
         (
             "PATH".into(),
             format!("{system_root}\\System32;{system_root}"),
@@ -387,6 +401,15 @@ pub fn minimal_child_env() -> Vec<(String, String)> {
             "COMSPEC".into(),
             format!("{system_root}\\system32\\cmd.exe"),
         ),
+        (
+            "PATHEXT".into(),
+            host("PATHEXT", ".COM;.EXE;.BAT;.CMD".into()),
+        ),
+        ("USERPROFILE".into(), user_profile),
+        ("LOCALAPPDATA".into(), local_app_data),
+        ("APPDATA".into(), app_data),
+        ("TMP".into(), temp.clone()),
+        ("TEMP".into(), temp),
     ]
 }
 
