@@ -156,41 +156,50 @@ async fn filesystem_boundary_denies_outside_and_allows_granted() {
     let denied = root.path().join("denied");
     std::fs::create_dir_all(&granted).unwrap();
     std::fs::create_dir_all(&denied).unwrap();
-    // Conjunctive AppContainer check: without this ACE even the owning
-    // user's files are unreachable from inside the container.
+    // Conjunctive AppContainer check: without this grant (DACL ACE + Low
+    // mandatory label) even the owning user's files are unreachable from
+    // inside the container.
     grant_access(&granted, &profile).expect("grant container SID on granted dir");
 
-    // 1. Write outside the granted scope: must be denied. The assertion is
-    //    the filesystem state, not cmd's exit-code semantics.
+    // One batch script performs both writes. A batch file (not
+    // `cmd /C <inline>`) because cmd does not follow MSVCRT quote rules —
+    // quotes nested through the command-line quoting layer reach cmd as
+    // literal backslashes and the redirect fails with a *syntax* error,
+    // silently voiding the denial assertion. The script itself lives in
+    // the granted dir so the container can read it.
+    let granted_target = granted.join("ok.txt");
     let denied_target = denied.join("escape.tmp");
-    let (_, _, denied_err) = run_container(
-        &profile,
-        &format!("echo nsk> \"{}\"", denied_target.display()),
+    let script = granted.join("write.bat");
+    std::fs::write(
+        &script,
+        format!(
+            "@echo nsk> \"{}\"\r\n@echo nsk> \"{}\"\r\n",
+            granted_target.display(),
+            denied_target.display()
+        ),
     )
-    .await;
+    .unwrap();
+
+    let (info, out, err) = run_container(&profile, &script.display().to_string()).await;
+
+    // Positive control: the granted write must succeed — otherwise the
+    // denial below proves nothing (child broken ≠ boundary enforced).
+    let content = std::fs::read_to_string(&granted_target).unwrap_or_else(|e| {
+        panic!(
+            "write inside the granted scope must succeed (positive control for the \
+             denial below): {e}; child exit={:?} stdout={out:?} stderr={err:?}",
+            info.exit_code
+        )
+    });
+    assert!(content.contains("nsk"));
+
+    // The security assertion: the out-of-scope write must be denied. The
+    // filesystem state is the assertion, not cmd's exit-code semantics.
     assert!(
         !denied_target.exists(),
         "AppContainer child wrote {} outside its granted scope — boundary NOT enforced",
         denied_target.display()
     );
-    eprintln!("denied write stderr (expected access denied): {denied_err}");
-
-    // 2. Positive control: write inside the granted scope must succeed
-    //    (proves the denial above is isolation, not a broken child).
-    let granted_target = granted.join("ok.txt");
-    let (info, out, err) = run_container(
-        &profile,
-        &format!("echo nsk> \"{}\"", granted_target.display()),
-    )
-    .await;
-    let content = std::fs::read_to_string(&granted_target).unwrap_or_else(|e| {
-        panic!(
-            "write inside the granted scope must succeed (positive control for the \
-             denial above): {e}; child exit={:?} stdout={out:?} stderr={err:?}",
-            info.exit_code
-        )
-    });
-    assert!(content.contains("nsk"));
 }
 
 #[tokio::test]

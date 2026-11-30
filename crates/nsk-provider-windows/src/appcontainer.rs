@@ -564,23 +564,66 @@ async fn verify_inner(profile: &AppContainerProfile) -> Result<(), SandboxError>
     use nsk_supervisor::monitor::ChildExit;
     use nsk_supervisor::process::ProcessSpec;
 
-    // A fresh user-owned directory: its DACL grants the user (and system
-    // principals) but neither this container SID nor ALL APPLICATION
-    // PACKAGES, so the container write must be denied. Unique per call
-    // (concurrent probes in one process must not share the target).
-    let dir = std::env::temp_dir().join(format!(
-        "nsk-ac-probe-{}-{}",
+    let unique = format!(
+        "{}-{}",
         std::process::id(),
         profile.name().rsplit('.').next().unwrap_or("0")
-    ));
-    std::fs::create_dir_all(&dir).map_err(|e| {
-        SandboxError::Isolation(format!("probe dir {} unusable: {e}", dir.display()))
+    );
+
+    // The forbidden target: a fresh user-owned directory whose DACL grants
+    // neither this container SID nor ALL APPLICATION PACKAGES — the
+    // container write must be denied.
+    let denied_dir = std::env::temp_dir().join(format!("nsk-ac-probe-denied-{unique}"));
+    std::fs::create_dir_all(&denied_dir).map_err(|e| {
+        SandboxError::Isolation(format!("probe dir {} unusable: {e}", denied_dir.display()))
     })?;
-    let target = dir.join("probe.tmp");
+    let denied_target = denied_dir.join("probe.tmp");
+
+    // The granted scope: holds the batch script (the container must be
+    // able to read it) and the positive-control marker. The script runs
+    // both writes so a single child proves the granted write works *and*
+    // the out-of-scope write is denied — "file absent" alone would be
+    // ambiguous between "denied" and "child never really tried".
+    //
+    // A batch file (not `cmd /C <inline>`) because cmd does not follow
+    // MSVCRT quote rules: quotes nested through the command-line quoting
+    // layer reach cmd as literal backslashes and the redirect fails with
+    // a *syntax* error, silently voiding the denial assertion.
+    let granted_dir = std::env::temp_dir().join(format!("nsk-ac-probe-granted-{unique}"));
+    let cleanup = |dirs: &[&std::path::PathBuf]| {
+        for d in dirs {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    };
+    if let Err(e) = std::fs::create_dir_all(&granted_dir) {
+        cleanup(&[&denied_dir]);
+        return Err(SandboxError::Isolation(format!(
+            "probe dir {} unusable: {e}",
+            granted_dir.display()
+        )));
+    }
+    if let Err(e) = grant_access(&granted_dir, profile) {
+        cleanup(&[&denied_dir, &granted_dir]);
+        return Err(e);
+    }
+    let marker = granted_dir.join("ran.tmp");
+    let script = granted_dir.join("probe.bat");
+    let script_body = format!(
+        "@echo nsk> \"{}\"\r\n@echo nsk> \"{}\"\r\n",
+        marker.display(),
+        denied_target.display()
+    );
+    if let Err(e) = std::fs::write(&script, &script_body) {
+        cleanup(&[&denied_dir, &granted_dir]);
+        return Err(SandboxError::Isolation(format!(
+            "probe script {} unusable: {e}",
+            script.display()
+        )));
+    }
 
     let mut spec = ProcessSpec::new("cmd.exe")
         .arg("/C")
-        .arg(format!("echo nsk> \"{}\"", target.display()));
+        .arg(script.display().to_string());
     // CreateProcess rejects a custom environment block without SystemRoot
     // (ERROR_ENVVAR_NOT_FOUND, 203) — even for a trivial probe child.
     spec.env = crate::spawn::minimal_child_env();
@@ -588,7 +631,7 @@ async fn verify_inner(profile: &AppContainerProfile) -> Result<(), SandboxError>
     let child = match crate::spawn::spawn_in_appcontainer(&spec, profile) {
         Ok(child) => child,
         Err(e) => {
-            let _ = std::fs::remove_dir_all(&dir);
+            cleanup(&[&denied_dir, &granted_dir]);
             return Err(e);
         }
     };
@@ -597,8 +640,9 @@ async fn verify_inner(profile: &AppContainerProfile) -> Result<(), SandboxError>
     let token_fact = process_token_is_appcontainer(child.pid);
     let _ = crate::job::resume_process_threads(child.pid);
     let waited = tokio::time::timeout(std::time::Duration::from_secs(15), child.exit).await;
-    let write_happened = target.exists();
-    let _ = std::fs::remove_dir_all(&dir);
+    let marker_written = marker.exists();
+    let denied_write_happened = denied_target.exists();
+    cleanup(&[&denied_dir, &granted_dir]);
 
     if !token_fact? {
         return Err(SandboxError::Isolation(
@@ -622,7 +666,15 @@ async fn verify_inner(profile: &AppContainerProfile) -> Result<(), SandboxError>
             ));
         }
     }
-    if write_happened {
+    if !marker_written {
+        return Err(SandboxError::Isolation(
+            "AppContainer child failed to write inside its *granted* scope — the probe \
+             machinery (grant or script) is broken, so the denial result would be \
+             meaningless"
+                .into(),
+        ));
+    }
+    if denied_write_happened {
         return Err(SandboxError::Isolation(
             "AppContainer child wrote outside its granted scope — the isolation boundary is \
              NOT enforced on this host"
