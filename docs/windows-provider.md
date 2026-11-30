@@ -1,6 +1,6 @@
-# NSK Windows Provider（§11，Phase 15 交付：Job Objects MVP + 受限令牌 spawn）
+# NSK Windows Provider（§11，Phase 15 交付：Job Objects MVP + 受限令牌 spawn + AppContainer 安全验证）
 
-当前状态：**Job Objects + 受限令牌 spawn（Windows CI 实测）**。Windows 没有
+当前状态：**Job Objects + 受限令牌 spawn + AppContainer 边界安全验证（Windows CI 实测）**。Windows 没有
 namespace / cgroups / POSIX rlimits，按 §11 要求独立设计安全边界：
 
 | 能力 | 状态 | 机制 |
@@ -12,7 +12,7 @@ namespace / cgroups / POSIX rlimits，按 §11 要求独立设计安全边界：
 | 网络隔离 | ❌ Unsupported | Job Objects 不提供（§11.3）→ 策略请求即拒绝 |
 | rlimits | ❌ Unsupported | 无 POSIX rlimit 机制 |
 | privilege_dropping | ✅ Available | CreateProcessAsUserW + DISABLE_MAX_PRIVILEGE 受限令牌 + 自管管道；探针经真实受限 spawn 功能验证（§11.4） |
-| AppContainer | ❌ Unsupported | 仅 PoC 检测（TokenIsAppContainer/TokenElevation）；§11.5 要求实际安全验证后才可作为边界 |
+| AppContainer | ✅ 边界已验证（能力未接线） | profile 创建 + SECURITY_CAPABILITIES 容器 spawn + §11.5 真实安全验证（令牌事实/越权写拒绝/授权写允许/loopback 拒绝，Windows CI）；fs/network 策略接线前能力报告保持 Unsupported |
 | no_new_privileges / seccomp | ❌ Unsupported | 无对应机制 |
 
 ## 机制细节
@@ -31,6 +31,19 @@ namespace / cgroups / POSIX rlimits，按 §11 要求独立设计安全边界：
   无逃逸窗口契约。令牌创建或 spawn 失败即中止执行（fail-closed，
   绝不静默回退到完整权限）。策略关闭 `drop_privileges` 时走原
   std/tokio spawn 路径。
+- **AppContainer 边界 + 安全验证**（§11.5，`appcontainer.rs`）：
+  `AppContainerProfile` 封装 profile 生命周期（CreateAppContainerProfile
+  / 名称确定性 SID 派生 / DeleteAppContainerProfile）；容器 spawn 经
+  `PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES`（空 capability 列表，
+  网络与 brokered 资源默认全拒）复用同一套管道 + 句柄继承白名单 +
+  CREATE_SUSPENDED 契约（`spawn.rs` 统一 `spawn_inner`）。
+  `grant_access` 向目标路径既有 DACL **追加**容器 SID 允许 ACE（绝不
+  整体替换）。§11.5 要求隔离边界必须经真实安全测试确认：探针每次
+  探测即创建一次性 profile、以挂起态 spawn 容器子进程，由**父进程**
+  查询子令牌 TokenIsAppContainer（子进程无法伪造）并要求越权写被拒；
+  `appcontainer_windows` CI 套件另断言授权目录写入成功（阳性对照）
+  与 loopback 连接被拒（监听器零连接）。验证失败仅如实记录诊断，
+  fs/network 隔离能力在策略接线前保持 Unsupported（fail-closed）。
 - **限制翻译**（`limits.rs`，跨平台单测）：memory →
   `JOB_OBJECT_LIMIT_PROCESS_MEMORY | JOB_OBJECT_LIMIT_JOB_MEMORY`
   （commit-charge 语义，超限是子进程内分配失败）；max_processes →
@@ -47,9 +60,10 @@ namespace / cgroups / POSIX rlimits，按 §11 要求独立设计安全边界：
 
 ## MVP 边界（诚实声明）
 
-1. **AppContainer 仅检测**：profile 创建机制需 §11.5 的实际安全验证，
-   未通过前能力报告保持 Unsupported。
-2. 文件系统/网络隔离依赖 AppContainer，随之同为后续项。
+1. **AppContainer 边界已验证、策略未接线**：profile 创建与容器 spawn
+   已通过 §11.5 真实安全验证（探针 + CI 套件），但 fs/network 隔离的
+   能力报告与策略执行尚未接入，故两项能力仍为 Unsupported。
+2. 文件系统/网络隔离落地（复用已验证的 AppContainer 边界）为后续项。
 
 ## CLI 用法（Windows 主机）
 
@@ -70,8 +84,14 @@ cargo run -p nsk-cli -- run --provider windows --relax-unsupported -- cmd /C ech
   子进程、用量核算、strict profile 拒绝；受限令牌端到端验证
   （`whoami /priv` 仅剩 SeChangeNotifyPrivilege、关闭 drop_privileges
   时保留完整令牌、stdin/参数经自管管道到达受限子进程）。
+- `crates/nsk-provider-windows/tests/appcontainer_windows.rs`（windows CI
+  运行）：§11.5 真实安全验证 —— profile 生命周期与 SID 名称确定性、
+  容器子进程令牌 TokenIsAppContainer（父进程查询，挂起态无竞争）、
+  越权文件写被拒 + 授权目录写成功（阳性对照）、loopback 连接被拒
+  （curl 退出码 + 监听器零连接双重断言）。
 
 ## 后续方向
 
-- AppContainer profile 创建 + 安全验证（§11.5）；
+- fs/network 隔离策略接线：把已验证的 AppContainer 边界接入
+  `filesystem_isolation` / `network_isolation` 能力报告与策略执行；
 - JobObjectNotificationLimitInformation 事件（完成端口）驱动的限值判定。

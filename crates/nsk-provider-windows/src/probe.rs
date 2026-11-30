@@ -7,11 +7,15 @@
 //! * **Restricted token** — derive a restricted token from the caller's
 //!   token, verify no privileges remain enabled, and spawn a trivial child
 //!   with it through the real `CreateProcessAsUserW` path (§11.4),
-//! * **AppContainer** — detection facts only (see [`crate::appcontainer`]).
+//! * **AppContainer** — detection facts plus functional security
+//!   verification of the isolation boundary (profile creation + container
+//!   spawn + out-of-scope write denial, see [`crate::appcontainer`]);
+//!   the fs/network isolation capability fields stay `Unsupported` until
+//!   the verified boundary is wired into policy enforcement.
 //!
 //! Everything Windows does not provide for this MVP (namespaces, rlimits,
-//! cgroups, filesystem/network isolation via Job Objects) is reported as
-//! `Unsupported` — never claimed, never silently degraded (§2.4, §2.6).
+//! cgroups, filesystem/network isolation *policy enforcement*) is reported
+//! as `Unsupported` — never claimed, never silently degraded (§2.4, §2.6).
 
 #[cfg(windows)]
 use nsk_core::capability::ToolInfo;
@@ -131,15 +135,20 @@ async fn probe_capabilities_windows() -> PlatformCapabilities {
         }
     };
 
-    // AppContainer: detection facts only; capability stays Unsupported
-    // until security validation (§11.5).
+    // AppContainer (§11.5): detection facts plus *functional security
+    // verification* — create a throwaway profile, spawn a suspended child
+    // inside the container, require its token to be an AppContainer token
+    // and an out-of-scope file write to be denied. The isolation
+    // capability fields below stay `Unsupported` either way: §11.5 forbids
+    // claiming an unverified boundary, and wiring the verified boundary
+    // into fs/network policy enforcement is a separate follow-up — an
+    // unwired boundary is not claimable either (fail-closed, §2.4).
     match crate::appcontainer::detect() {
         Ok(facts) => {
             diagnostics.push(Diagnostic::info(
                 codes::CAPABILITY_UNVERIFIED,
                 format!(
-                    "AppContainer detection: in_appcontainer={}, caller_elevated={} — \
-                     profile-creation machinery pending security validation (§11.5)",
+                    "AppContainer detection: in_appcontainer={}, caller_elevated={}",
                     facts.in_appcontainer, facts.caller_elevated
                 ),
             ));
@@ -148,6 +157,23 @@ async fn probe_capabilities_windows() -> PlatformCapabilities {
             diagnostics.push(Diagnostic::warning(
                 codes::CAPABILITY_UNVERIFIED,
                 format!("AppContainer detection failed: {e}"),
+            ));
+        }
+    }
+    match crate::appcontainer::verify_appcontainer_spawn().await {
+        Ok(()) => {
+            diagnostics.push(Diagnostic::info(
+                codes::CAPABILITY_VERIFIED,
+                "AppContainer security verification passed (§11.5): profile creation + \
+                 container spawn verified; child token confirmed AppContainer and \
+                 out-of-scope file write denied. fs/network isolation policy wiring \
+                 remains a follow-up, so isolation fields stay Unsupported",
+            ));
+        }
+        Err(e) => {
+            diagnostics.push(Diagnostic::warning(
+                codes::CAPABILITY_UNVERIFIED,
+                format!("AppContainer security verification failed: {e}"),
             ));
         }
     }

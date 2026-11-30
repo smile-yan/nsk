@@ -20,11 +20,20 @@
       `Available`;Windows CI 端到端断言(`whoami /priv` 仅剩
       SeChangeNotifyPrivilege、关闭 drop_privileges 保留完整令牌、
       stdin/参数经管道到达受限子进程)。
-- [ ] **AppContainer profile 创建 + 实际安全验证(§11.5)**:当前仅 PoC
-      检测(`appcontainer.rs`:in_appcontainer / caller_elevated)。
-      设计书要求隔离边界必须通过真实安全测试后才可声明,验证通过前
-      能力报告保持 `Unsupported`(fail-closed)。
-- [ ] **fs/network 隔离落地**:依赖上一条;AppContainer 验证通过后接入
+- [x] **AppContainer profile 创建 + 实际安全验证(§11.5)**:2026-11-30
+      完成。`appcontainer.rs` 新增 `AppContainerProfile`(Create/
+      Derive/Delete + 名称确定性 SID)、`grant_access`(既有 DACL 追加
+      容器 SID 允许 ACE,绝不整体替换)与 `process_token_is_appcontainer`;
+      `spawn.rs` 重构出统一 `spawn_inner` 并新增
+      `spawn_in_appcontainer`(PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
+      空 capability 列表)。§11.5 真实安全验证双层落地:探针每次探测
+      创建一次性 profile、挂起态 spawn 容器子进程,父进程查询子令牌
+      TokenIsAppContainer 并要求越权写被拒;`appcontainer_windows` CI
+      套件另断言 profile 生命周期/SID 稳定性、授权目录写成功(阳性
+      对照)、loopback 连接被拒(curl 退出码 + 监听器零连接双断言)。
+      fs/network 隔离策略接线完成前,能力报告保持 `Unsupported`
+      (fail-closed)。
+- [ ] **fs/network 隔离落地**:AppContainer 边界已验证(上一条),接入
       `filesystem_isolation` / `network_isolation` 能力报告与策略执行。
 - [ ] **JobObjectNotificationLimitInformation 事件驱动限值判定**:
       完成端口事件替代「超限 → 非零退出码」的推断路径,使内存/进程数

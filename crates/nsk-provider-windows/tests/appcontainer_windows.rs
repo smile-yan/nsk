@@ -1,0 +1,207 @@
+//! AppContainer security verification suite (§11.5) — Windows CI only.
+//!
+//! The design document requires the AppContainer isolation boundary to be
+//! confirmed by **real security testing** before any capability may be
+//! claimed (§11.5), and the fail-closed posture forbids claiming an
+//! unwired boundary (§2.4). These tests exercise the real machinery:
+//!
+//! * profile lifecycle — create / derive (name-deterministic SID) /
+//!   re-open / delete;
+//! * token facts — a child spawned via `spawn_in_appcontainer` really
+//!   carries an AppContainer token (queried by the parent while the child
+//!   is still suspended, so the child cannot spoof it), while the parent
+//!   is not in a container;
+//! * filesystem boundary — a write outside the granted scope is denied,
+//!   while a write into a directory explicitly granted to the container
+//!   SID succeeds (positive control: the child *can* run and write);
+//! * network boundary — a loopback connect from inside the container is
+//!   denied (no capability granted), confirmed both by the child exit
+//!   code and by the listener never accepting a connection.
+
+#![cfg(windows)]
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::net::TcpListener;
+use std::time::Duration;
+
+use nsk_core::result::ExitInfo;
+use nsk_provider_windows::appcontainer::{
+    AppContainerProfile, grant_access, process_token_is_appcontainer,
+};
+use nsk_provider_windows::spawn::spawn_in_appcontainer;
+use nsk_supervisor::monitor::ChildExit;
+use nsk_supervisor::process::ProcessSpec;
+
+/// Unique, rules-compliant profile name per test process (letters/digits/
+/// dots, ≤ 50 chars).
+fn unique_name(tag: &str) -> String {
+    format!("nsk.sandbox.t{tag}.{}", std::process::id())
+}
+
+/// Create a throwaway profile, or skip the test when the host cannot
+/// create AppContainer profiles (the probe reports that case honestly as
+/// unverified; there is no boundary to assert here). The returned guard
+/// deletes the profile on drop.
+fn profile_or_skip(tag: &str) -> Option<(AppContainerProfile, ProfileCleanup)> {
+    let name = unique_name(tag);
+    match AppContainerProfile::create_or_open(&name) {
+        Ok(p) => Some((p, ProfileCleanup(name))),
+        Err(e) => {
+            eprintln!("skipping: AppContainer profile creation unavailable on this host: {e}");
+            None
+        }
+    }
+}
+
+struct ProfileCleanup(String);
+impl Drop for ProfileCleanup {
+    fn drop(&mut self) {
+        if let Ok(p) = AppContainerProfile::derive(&self.0) {
+            let _ = p.delete();
+        }
+    }
+}
+
+fn container_spec(script: &str) -> ProcessSpec {
+    let mut spec = ProcessSpec::new("cmd.exe").arg("/C").arg(script);
+    // Suspended so the parent can inspect the token before the first
+    // instruction runs (no-escape-window contract, §11.3).
+    spec.creation_flags = nsk_provider_windows::CREATE_SUSPENDED;
+    spec
+}
+
+/// Spawn a container child running `script`, resume it and wait for exit.
+async fn run_container(profile: &AppContainerProfile, script: &str) -> ExitInfo {
+    let child = spawn_in_appcontainer(&container_spec(script), profile)
+        .expect("AppContainer spawn must succeed once profile creation works");
+    nsk_provider_windows::job::resume_process_threads(child.pid).expect("resume container child");
+    let waited = tokio::time::timeout(Duration::from_secs(30), child.exit)
+        .await
+        .expect("container child must exit within 30s");
+    match waited {
+        ChildExit::Exited(info) => info,
+        ChildExit::WaitFailed(msg) => panic!("container child wait failed: {msg}"),
+    }
+}
+
+#[test]
+fn profile_lifecycle_and_sid_stability() {
+    let Some((profile, _guard)) = profile_or_skip("lc") else {
+        return;
+    };
+    let sid = profile.sid_string().expect("sid string");
+    assert!(
+        sid.starts_with("S-1-15-2-"),
+        "AppContainer SIDs live under S-1-15-2, got {sid}"
+    );
+
+    // Derivation is name-deterministic and independent of creation.
+    let derived = AppContainerProfile::derive(profile.name()).expect("derive");
+    assert_eq!(sid, derived.sid_string().unwrap());
+
+    // Re-opening an existing profile yields the same identity.
+    let reopened = AppContainerProfile::create_or_open(profile.name()).expect("re-open");
+    assert_eq!(sid, reopened.sid_string().unwrap());
+}
+
+#[tokio::test]
+async fn container_child_token_is_appcontainer() {
+    let Some((profile, _guard)) = profile_or_skip("tok") else {
+        return;
+    };
+
+    // Contrast fact: this test process is not itself in a container.
+    let facts = nsk_provider_windows::appcontainer::detect().expect("detect");
+    assert!(!facts.in_appcontainer);
+
+    let child = spawn_in_appcontainer(&container_spec("exit 0"), &profile).expect("spawn");
+    // The child is still suspended: the token fact cannot race with exit.
+    let is_ac = process_token_is_appcontainer(child.pid).expect("token query");
+    nsk_provider_windows::job::resume_process_threads(child.pid).expect("resume");
+    let waited = tokio::time::timeout(Duration::from_secs(30), child.exit)
+        .await
+        .expect("child must exit");
+    assert!(
+        matches!(waited, ChildExit::Exited(ref i) if i.exit_code == Some(0)),
+        "trivial container child must run to exit 0, got {waited:?}"
+    );
+    assert!(
+        is_ac,
+        "child spawned with SECURITY_CAPABILITIES must carry an AppContainer token"
+    );
+}
+
+#[tokio::test]
+async fn filesystem_boundary_denies_outside_and_allows_granted() {
+    let Some((profile, _guard)) = profile_or_skip("fs") else {
+        return;
+    };
+
+    let root = tempfile::tempdir().expect("tempdir");
+    let granted = root.path().join("granted");
+    let denied = root.path().join("denied");
+    std::fs::create_dir_all(&granted).unwrap();
+    std::fs::create_dir_all(&denied).unwrap();
+    // Conjunctive AppContainer check: without this ACE even the owning
+    // user's files are unreachable from inside the container.
+    grant_access(&granted, &profile).expect("grant container SID on granted dir");
+
+    // 1. Write outside the granted scope: must be denied. The assertion is
+    //    the filesystem state, not cmd's exit-code semantics.
+    let denied_target = denied.join("escape.tmp");
+    run_container(
+        &profile,
+        &format!("echo nsk> \"{}\"", denied_target.display()),
+    )
+    .await;
+    assert!(
+        !denied_target.exists(),
+        "AppContainer child wrote {} outside its granted scope — boundary NOT enforced",
+        denied_target.display()
+    );
+
+    // 2. Positive control: write inside the granted scope must succeed
+    //    (proves the denial above is isolation, not a broken child).
+    let granted_target = granted.join("ok.txt");
+    run_container(
+        &profile,
+        &format!("echo nsk> \"{}\"", granted_target.display()),
+    )
+    .await;
+    let content = std::fs::read_to_string(&granted_target).expect(
+        "write inside the granted scope must succeed (positive control for the denial above)",
+    );
+    assert!(content.contains("nsk"));
+}
+
+#[tokio::test]
+async fn network_boundary_denies_loopback_connect() {
+    let Some((profile, _guard)) = profile_or_skip("net") else {
+        return;
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+
+    // No capability is granted to the container, so the connect must fail.
+    // curl exits 7 (couldn't connect) when blocked; `|| exit 7` keeps any
+    // curl-level failure distinguishable from a successful transfer (0).
+    let script = format!("curl.exe -s -o NUL -m 5 http://127.0.0.1:{port}/ && exit 0 || exit 7");
+    let info = run_container(&profile, &script).await;
+    assert_eq!(
+        info.exit_code,
+        Some(7),
+        "loopback connect from inside the container must fail (curl exit 7)"
+    );
+
+    // Authoritative check: no connection ever reached the listener. On a
+    // broken boundary curl's SYN would be sitting in the accept backlog
+    // even though nothing responded to it.
+    std::thread::sleep(Duration::from_millis(200));
+    match listener.accept() {
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+        Ok(_) => panic!("a connection from the AppContainer reached the listener"),
+        Err(e) => panic!("listener accept failed unexpectedly: {e}"),
+    }
+}

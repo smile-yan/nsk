@@ -19,7 +19,7 @@
 | 12 | Diagnostics（§15） | ✅ 完成 | 能力报告（CLI doctor/capabilities）、结构化诊断码、tracing 日志 |
 | 13 | CLI（§ Phase 13） | ✅ 完成 | doctor/capabilities/run/inspect/cleanup + `--relax-unsupported` |
 | 14 | Stability & Security（§16） | ✅ 完成 | 安全/压力/恢复测试矩阵、CI 矩阵 |
-| 15 | Windows Provider（§11） | ✅ 完成 | **Job Objects MVP**：CREATE_SUSPENDED→作业分配→恢复、内存/进程数/CPU rate 硬限、UI 限制、整树终止、用量核算；受限令牌 spawn 接线完成（CreateProcessAsUserW + 自管管道 + 句柄继承白名单，探针功能验证后报 Available）；AppContainer 仅检测（§11.5 安全验证前置）；windows CI 集成测试 |
+| 15 | Windows Provider（§11） | ✅ 完成 | **Job Objects MVP**：CREATE_SUSPENDED→作业分配→恢复、内存/进程数/CPU rate 硬限、UI 限制、整树终止、用量核算；受限令牌 spawn 接线完成（CreateProcessAsUserW + 自管管道 + 句柄继承白名单，探针功能验证后报 Available）；AppContainer profile 创建 + 容器 spawn（PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES）+ §11.5 真实安全验证（探针 + appcontainer_windows 套件：令牌事实/越权写拒绝/授权写允许/loopback 拒绝），fs/network 策略接线前能力保持 Unsupported；windows CI 集成测试 |
 | 16 | macOS Provider（§12） | ✅ 完成 | **Seatbelt PoC**：sandbox-exec 拒绝式 profile（workspace 写隔离 + 网络策略 + setuid 拒绝）、探针功能验证、supervisor 看门狗（内存/进程数反应式执行）、macOS 验收测试；macOS CI 覆盖 |
 | 17 | 使用示例集（文档/开发体验） | ✅ 完成 | [examples/](../examples/)（`nsk-examples`，workspace 成员）：6 个可运行单文件场景（隔离执行/资源限制/超时/事件/调度/CLI 代码路径）+ 示例目录 README，随 CI 编译与 clippy 检查 |
 
@@ -48,11 +48,14 @@
    内核头文件审计与 aarch64 运行时验证（`seccomp_linux` 测试，Linux CI
    对 x86_64 持续执行），其余部署环境启用前仍需按环境验证。
 4. 磁盘硬配额：无机制，咨询性扫描（NSK4000 诊断）。
-5. Windows：AppContainer 完整实现（§11.5 安全验证前置）为后续项；
-   fs/network 隔离在 Windows 上依赖 AppContainer，当前 fail-closed。
-   受限令牌 spawn 已接线（2026-11-30，§11.4：CreateProcessAsUserW +
-   自管管道 + PROC_THREAD_ATTRIBUTE_HANDLE_LIST 继承白名单，探针经
-   真实受限 spawn 功能验证后 privilege_dropping 报 Available）。
+5. Windows：受限令牌 spawn 已接线（2026-11-30，§11.4：
+   CreateProcessAsUserW + 自管管道 + PROC_THREAD_ATTRIBUTE_HANDLE_LIST
+   继承白名单，探针经真实受限 spawn 功能验证后 privilege_dropping 报
+   Available）。AppContainer profile 创建 + 真实安全验证已完成
+   （2026-11-30，§11.5：SECURITY_CAPABILITIES 容器 spawn，探针断言
+   子进程令牌 TokenIsAppContainer 且越权写被拒绝；appcontainer_windows
+   CI 套件另断言授权写允许 + loopback 连接拒绝）；fs/network 隔离的
+   策略接线（能力报告 + 策略执行）为后续项，接线前保持 fail-closed。
 6. macOS：sandbox-exec 已被 Apple 废弃（PoC 级边界，探针功能验证）；
    读路径无法按路径收敛（`deny_host_paths` fail-closed）；内存/进程数
    限制为看门狗反应式执行（有超调窗口，诊断明示）。

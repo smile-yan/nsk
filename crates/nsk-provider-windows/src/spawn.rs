@@ -1,8 +1,9 @@
-//! Restricted-token process creation (§11.4) — `CreateProcessAsUserW` with
-//! self-managed pipes, feeding the supervisor's [`PreSpawnedChild`] path.
+//! Restricted-token / AppContainer process creation (§11.4, §11.5) —
+//! `CreateProcessAsUserW` / `CreateProcessW` with self-managed pipes,
+//! feeding the supervisor's [`PreSpawnedChild`] path.
 //!
-//! std/tokio cannot spawn with an alternate token, so the provider builds
-//! the spawn itself:
+//! std/tokio cannot spawn with an alternate token or security capabilities,
+//! so the provider builds the spawn itself:
 //!
 //! * three anonymous pipes (stdin/stdout/stderr); the child ends are
 //!   inheritable, the parent ends are stripped of `HANDLE_FLAG_INHERIT`;
@@ -11,6 +12,12 @@
 //!   handles (other sandboxes' pipe ends during concurrent spawns, console
 //!   handles, …). `bInheritHandles=TRUE` without an allowlist would leak
 //!   every inheritable handle in this process into the sandbox;
+//! * §11.4 ([`spawn_with_token`]): the child is created with a restricted
+//!   primary token via `CreateProcessAsUserW`;
+//! * §11.5 ([`spawn_in_appcontainer`]): the child is created inside an
+//!   AppContainer via `PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES`
+//!   carrying the profile SID (no capabilities granted — network and
+//!   brokered resources stay denied);
 //! * `CREATE_SUSPENDED` (from the caller's `ProcessSpec.creation_flags`) so
 //!   the supervisor can place the child under the Job Object before its
 //!   first instruction — the same no-escape-window contract as the
@@ -29,16 +36,18 @@ use nsk_supervisor::process::ProcessSpec;
 use windows_sys::Win32::Foundation::{
     CloseHandle, HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation, WAIT_FAILED,
 };
-use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+use windows_sys::Win32::Security::{SECURITY_ATTRIBUTES, SECURITY_CAPABILITIES};
 use windows_sys::Win32::System::Pipes::CreatePipe;
 use windows_sys::Win32::System::Threading::{
-    CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW, DeleteProcThreadAttributeList,
-    EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess, INFINITE, InitializeProcThreadAttributeList,
-    LPPROC_THREAD_ATTRIBUTE_LIST, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_INFORMATION,
-    STARTF_USESTDHANDLES, STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute,
-    WaitForSingleObject,
+    CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW, CreateProcessW,
+    DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess, INFINITE,
+    InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
+    PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
+    PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOEXW, TerminateProcess,
+    UpdateProcThreadAttribute, WaitForSingleObject,
 };
 
+use crate::appcontainer::AppContainerProfile;
 use crate::cmdline;
 use crate::token::{RestrictedToken, last_error};
 
@@ -110,7 +119,18 @@ fn wide_arg(s: &std::ffi::OsStr) -> Vec<u16> {
     s.encode_wide().collect()
 }
 
-/// Spawn `spec` with the restricted primary token `token`.
+/// The identity the child process is created with.
+#[derive(Clone, Copy)]
+enum SpawnIdentity<'a> {
+    /// `CreateProcessAsUserW` with a restricted primary token (§11.4).
+    Token(&'a RestrictedToken),
+    /// `CreateProcessW` + `PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES`
+    /// carrying the AppContainer SID (§11.5); the child runs inside the
+    /// container with no capabilities granted.
+    AppContainer(&'a AppContainerProfile),
+}
+
+/// Spawn `spec` with the restricted primary token `token` (§11.4).
 ///
 /// The child starts suspended when `spec.creation_flags` carries
 /// `CREATE_SUSPENDED` (the provider's job-assignment contract). On success
@@ -120,6 +140,30 @@ fn wide_arg(s: &std::ffi::OsStr) -> Vec<u16> {
 pub fn spawn_with_token(
     spec: &ProcessSpec,
     token: &RestrictedToken,
+) -> Result<PreSpawnedChild, SandboxError> {
+    spawn_inner(spec, SpawnIdentity::Token(token))
+}
+
+/// Spawn `spec` inside the AppContainer identified by `profile` (§11.5).
+///
+/// The container is applied via `PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES`
+/// with an empty capability list: no network capability, no brokered
+/// access — everything not explicitly granted to the container SID (see
+/// [`crate::appcontainer::grant_access`]) is denied by the conjunctive
+/// AppContainer access check. Same pipe/suspended/exit-future contract as
+/// [`spawn_with_token`].
+pub fn spawn_in_appcontainer(
+    spec: &ProcessSpec,
+    profile: &AppContainerProfile,
+) -> Result<PreSpawnedChild, SandboxError> {
+    spawn_inner(spec, SpawnIdentity::AppContainer(profile))
+}
+
+/// Shared spawn implementation: pipes + inheritance allowlist + attribute
+/// list, then process creation under the requested identity.
+fn spawn_inner(
+    spec: &ProcessSpec,
+    identity: SpawnIdentity<'_>,
 ) -> Result<PreSpawnedChild, SandboxError> {
     if spec.argv.is_empty() {
         return Err(SandboxError::Spawn("empty argv".into()));
@@ -170,18 +214,24 @@ pub fn spawn_with_token(
             None => None,
         };
 
-        // 3. Attribute list: inherit exactly the three child pipe ends.
+        // 3. Attribute list: the handle-inheritance allowlist always, plus
+        // the AppContainer security capabilities when requested.
         let handle_list: [HANDLE; 3] = [stdin_read.0, stdout_write.0, stderr_write.0];
+        let attr_count = match identity {
+            SpawnIdentity::Token(_) => 1,
+            SpawnIdentity::AppContainer(_) => 2,
+        };
         let mut attr_size = 0usize;
         // First call reports the required size (fails with
         // ERROR_INSUFFICIENT_BUFFER by design).
-        let _ = InitializeProcThreadAttributeList(std::ptr::null_mut(), 1, 0, &mut attr_size);
+        let _ =
+            InitializeProcThreadAttributeList(std::ptr::null_mut(), attr_count, 0, &mut attr_size);
         if attr_size == 0 {
             return Err(spawn_err("InitializeProcThreadAttributeList(size)"));
         }
         let mut attr_buf = vec![0u8; attr_size];
         let attr_list = attr_buf.as_mut_ptr() as LPPROC_THREAD_ATTRIBUTE_LIST;
-        if InitializeProcThreadAttributeList(attr_list, 1, 0, &mut attr_size) == 0 {
+        if InitializeProcThreadAttributeList(attr_list, attr_count, 0, &mut attr_size) == 0 {
             return Err(spawn_err("InitializeProcThreadAttributeList"));
         }
         let _attr_guard = AttrListGuard(attr_list);
@@ -198,6 +248,32 @@ pub fn spawn_with_token(
             return Err(spawn_err("UpdateProcThreadAttribute(handle list)"));
         }
 
+        // The SECURITY_CAPABILITIES value must outlive the CreateProcess
+        // call, so it lives on this frame (not inside the match below).
+        let mut sec_caps = SECURITY_CAPABILITIES {
+            AppContainerSid: std::ptr::null_mut(),
+            Capabilities: std::ptr::null_mut(),
+            CapabilityCount: 0,
+            Reserved: 0,
+        };
+        if let SpawnIdentity::AppContainer(profile) = identity {
+            sec_caps.AppContainerSid = profile.sid();
+            if UpdateProcThreadAttribute(
+                attr_list,
+                0,
+                PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES as usize,
+                &sec_caps as *const SECURITY_CAPABILITIES as *const core::ffi::c_void,
+                std::mem::size_of::<SECURITY_CAPABILITIES>(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            ) == 0
+            {
+                return Err(spawn_err(
+                    "UpdateProcThreadAttribute(security capabilities)",
+                ));
+            }
+        }
+
         // 4. Startup info: explicit std handles + the attribute list.
         let mut si: STARTUPINFOEXW = std::mem::zeroed();
         si.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
@@ -207,24 +283,42 @@ pub fn spawn_with_token(
         si.StartupInfo.hStdError = stderr_write.0;
         si.lpAttributeList = attr_list;
 
-        // 5. Create the process with the restricted token.
+        // 5. Create the process under the requested identity.
         let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
         let flags = spec.creation_flags | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT;
-        let rc = CreateProcessAsUserW(
-            token.raw_handle(),
-            std::ptr::null(),
-            cmdline_buf.as_mut_ptr(),
-            std::ptr::null(),
-            std::ptr::null(),
-            1, // inherit handles — restricted to the allowlist above
-            flags,
-            env_block.as_ptr() as *const core::ffi::c_void,
-            cwd_buf.as_ref().map_or(std::ptr::null(), |v| v.as_ptr()),
-            &si as *const STARTUPINFOEXW as *const _,
-            &mut pi,
-        );
+        let rc = match identity {
+            SpawnIdentity::Token(token) => CreateProcessAsUserW(
+                token.raw_handle(),
+                std::ptr::null(),
+                cmdline_buf.as_mut_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                1, // inherit handles — restricted to the allowlist above
+                flags,
+                env_block.as_ptr() as *const core::ffi::c_void,
+                cwd_buf.as_ref().map_or(std::ptr::null(), |v| v.as_ptr()),
+                &si as *const STARTUPINFOEXW as *const _,
+                &mut pi,
+            ),
+            SpawnIdentity::AppContainer(_) => CreateProcessW(
+                std::ptr::null(),
+                cmdline_buf.as_mut_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                1, // inherit handles — restricted to the allowlist above
+                flags,
+                env_block.as_ptr() as *const core::ffi::c_void,
+                cwd_buf.as_ref().map_or(std::ptr::null(), |v| v.as_ptr()),
+                &si as *const STARTUPINFOEXW as *const _,
+                &mut pi,
+            ),
+        };
         if rc == 0 {
-            return Err(spawn_err("CreateProcessAsUserW"));
+            let context = match identity {
+                SpawnIdentity::Token(_) => "CreateProcessAsUserW",
+                SpawnIdentity::AppContainer(_) => "CreateProcessW(AppContainer)",
+            };
+            return Err(spawn_err(context));
         }
 
         // 6. Hand over: child owns its pipe ends; close our copies plus the

@@ -21,9 +21,18 @@
 //!   verifies the full path functionally (spawn a trivial child with the
 //!   token, require exit 0), so `privilege_dropping` reports `Available`
 //!   only where restricted-token spawn actually works.
-//! * **AppContainer** ([`appcontainer`], §11.5): detection facts only;
-//!   profile-creation machinery stays out until real security validation
-//!   confirms the isolation boundary (§11.5 requirement).
+//! * **AppContainer** ([`appcontainer`], §11.5): profile lifecycle
+//!   (create/derive/delete), container spawn via
+//!   `PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES`, and **real security
+//!   verification** of the isolation boundary — the probe spawns a
+//!   suspended container child, confirms its token is an AppContainer
+//!   token and requires an out-of-scope file write to be denied; the
+//!   `appcontainer_windows` integration suite additionally asserts
+//!   granted-scope writes succeed and loopback network access is denied.
+//!   The fs/network isolation capability fields stay `Unsupported` until
+//!   the verified boundary is wired into policy enforcement (§11.5 +
+//!   fail-closed §2.4: neither an unverified nor an unwired boundary may
+//!   be claimed).
 //!
 //! Fail-closed rules (§2.4):
 //! * filesystem/network isolation requested → refused by the Policy Engine
