@@ -373,8 +373,8 @@ async fn network_boundary_denies_loopback_connect() {
     let port = listener.local_addr().unwrap().port();
     listener.set_nonblocking(true).unwrap();
 
-    // No capability is granted to the container, so the connect must fail.
-    // curl exits 7 (couldn't connect) when the socket operation is denied.
+    // No capability is granted to the container, so the connect must fail:
+    // curl exits 7 (refused outright) or 28 (timed out on a dropped SYN).
     let url = format!("http://127.0.0.1:{port}/");
     let (info, out, err) =
         run_container_argv(&profile, &scope, &[&curl, "-s", "-m", "5", &url]).await;
@@ -388,11 +388,11 @@ async fn network_boundary_denies_loopback_connect() {
         Ok(_) => panic!("a connection from the AppContainer reached the listener"),
         Err(e) => panic!("listener accept failed unexpectedly: {e}"),
     }
-    assert_eq!(
+    assert!(
+        matches!(info.exit_code, Some(7) | Some(28)),
+        "loopback connect from inside the container must be denied (curl exit 7 refused / 28 \
+         dropped-SYN timeout), got {:?}; stdout={:?} stderr={:?}",
         info.exit_code,
-        Some(7),
-        "loopback connect from inside the container must be refused (curl exit 7); \
-         stdout={:?} stderr={:?}",
         one_line(&out),
         one_line(&err)
     );

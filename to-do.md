@@ -37,7 +37,8 @@
 - [x] **fs/network 隔离落地**:2026-11-30 完成。能力报告:探针改为按域
       独立验证(`verify_appcontainer_boundary`)——文件系统域要求「容器令
       牌 + 授权目录写入成功(阳性对照)+ 越权写被拒」,网络域先要求容器内
-      `curl.exe --version` 成功再要求 loopback 连接被拒(curl 退出码 7 +
+      `curl.exe --version` 成功再要求 loopback 连接被拒(curl 退出码 7 直接
+      拒绝 / 28 静默丢包超时 +
       监听器零连接),两个域分别决定 `filesystem_isolation` /
       `network_isolation` 是否 `Available`(未通过即 `Unsupported`,
       fail-closed)。网络域的 curl 由父进程直接以容器身份拉起(不经 cmd:

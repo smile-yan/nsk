@@ -45,7 +45,8 @@ Windows 没有 namespace / cgroups / POSIX rlimits，按 §11 要求独立设计
   （相对文件名写入，避免批处理与引号层），由**父进程**查询子令牌
   TokenIsAppContainer（子进程无法伪造），先要求授权目录写入成功
   （阳性对照）再要求越界写被拒；网络——先要求容器内 `curl.exe --version`
-  成功（阳性对照），再要求其 loopback 连接失败（curl 退出码 7）**且**
+  成功（阳性对照），再要求其 loopback 连接失败（curl 退出码 7 直接拒绝，
+  或 28 静默丢包超时）**且**
   监听器零连接。两个域独立报告，失败即对应能力保持 Unsupported
   （fail-closed）。网络半段的 `curl.exe` 由**父进程直接以容器身份拉起**，
   不经 `cmd`：容器内子进程再让 cmd 创建第二个进程会被拒（"Access is

@@ -642,10 +642,11 @@ impl BoundaryVerification {
 /// 5. require `curl.exe --version` to succeed inside the container, so a
 ///    failing connect is a network decision and not a missing/broken tool,
 /// 6. bind a loopback listener in the parent, have the container connect to
-///    it, and require curl's "couldn't connect" (exit 7) *and* that no
-///    connection ever reached the listener — the authoritative half, since
-///    on a broken boundary the SYN would sit in the accept backlog even
-///    though nothing answered it.
+///    it, and require a denial (curl exit 7 refused outright, or 28 when
+///    the SYN is dropped silently) *and* that no connection ever reached
+///    the listener — the authoritative half, since on a broken boundary
+///    the SYN would sit in the accept backlog even though nothing answered
+///    it.
 ///
 /// Inline `cmd /C` commands with the CWD under test are used instead of a
 /// batch script: with an ungranted CWD, `cmd /C <script.bat>` was refused
@@ -900,7 +901,7 @@ async fn verify_network(
         .map_err(|e| SandboxError::Isolation(format!("probe listener setup failed: {e}")))?;
 
     // curl's own exit code carries the decision: 0 = transfer succeeded,
-    // 7 = "couldn't connect" (the socket was refused by the boundary).
+    // 7 = refused outright, 28 = timed out on a silently dropped SYN.
     let url = format!("http://127.0.0.1:{port}/");
     let connect = run_container_child(
         profile,
@@ -930,17 +931,22 @@ async fn verify_network(
     }
 
     match connect.exit {
-        // curl's "couldn't connect to host": the container's socket
-        // operation was refused by the isolation boundary.
-        Some(7) => Ok(()),
+        // Both are denial outcomes, told apart by *how* the boundary says
+        // no: 7 = "couldn't connect" (the socket operation was refused
+        // outright, e.g. an RST), 28 = the connect timed out because the
+        // SYN was dropped silently — the AppContainer / WFP path does the
+        // latter on Windows CI (2026-11-30). A timeout alone could also
+        // mean a hung peer, but the accept check above already proved no
+        // connection ever reached the listener, so nothing answered.
+        Some(7 | 28) => Ok(()),
         Some(0) => Err(SandboxError::Isolation(format!(
             "AppContainer child reached the loopback listener and transferred data — the \
              network boundary is NOT enforced on this host ({})",
             connect.describe()
         ))),
         _ => Err(SandboxError::Isolation(format!(
-            "container connect attempt did not report curl's \"couldn't connect\" (7) — the \
-             probe result is ambiguous ({})",
+            "container connect attempt did not report a denial (curl exit 7 \"couldn't \
+             connect\" / 28 silent-drop timeout) — the probe result is ambiguous ({})",
             connect.describe()
         ))),
     }

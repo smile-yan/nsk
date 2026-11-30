@@ -188,7 +188,8 @@ async fn probe_capabilities_windows() -> PlatformCapabilities {
         diagnostics.push(Diagnostic::info(
             codes::CAPABILITY_VERIFIED,
             "AppContainer network boundary verified (§11.5): loopback connect from inside the \
-             container denied (curl could not connect, listener saw no connection)",
+             container denied (curl refused or timed out on a dropped SYN, listener saw no \
+             connection)",
         ));
         CapabilityStatus::Available
     } else {
