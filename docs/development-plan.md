@@ -66,4 +66,8 @@
    限值事件。
 6. macOS：sandbox-exec 已被 Apple 废弃（PoC 级边界，探针功能验证）；
    读路径无法按路径收敛（`deny_host_paths` fail-closed）；内存/进程数
-   限制为看门狗反应式执行（有超调窗口，诊断明示）。
+   限制为看门狗反应式执行（有超调窗口，诊断明示）。替代机制已评估
+   （[macos-sandbox-alternative-evaluation.md](macos-sandbox-alternative-evaluation.md)，
+   2026-11-30）：App Sandbox 不适用、Endpoint Security 仅列需 root +
+   Apple entitlement 的 L2 预案、虚拟化归强隔离档，故**维持 Seatbelt**；
+   机制移除/语义变化由探针断言触发 fail-closed。

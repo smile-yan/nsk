@@ -86,9 +86,26 @@
 来源:[docs/macos-provider.md](docs/macos-provider.md)「后续方向」、
 [docs/development-plan.md](docs/development-plan.md) 已知差异第 6 条。
 
-- [ ] **sandbox-exec 替代方案评估**:sandbox-exec 已被 Apple 废弃,
-      评估 Endpoint Security / App Sandbox 契约范围作为 PoC 级边界的
-      后继机制。
+- [x] **sandbox-exec 替代方案评估**:2026-11-30 完成。新增
+      [docs/macos-sandbox-alternative-evaluation.md](docs/macos-sandbox-alternative-evaluation.md):
+      以七条硬判据(任意未改写进程树 / 运行期路径作用域 / 文件+网络两域 /
+      无 root / 无 Apple 审批 / 公开文档化 / fail-closed)逐项评估。结论
+      **不迁移**,Seatbelt 继续作为 PoC 级边界;App Sandbox 判定「不适用」
+      (编译期签名绑容器、网络 entitlement 只有 client/server 粒度、任意
+      二进制需重签才能继承沙箱);Endpoint Security 仅列 L2 预案(文件域
+      AUTH_OPEN/EXEC 等已文档化且更细,但需 root + Apple 授予的受限
+      entitlement + 签名 bundle + 用户授权,网络域到 macOS 26.4 才有未文档
+      化的 `RESERVED_5` 出站 AUTH、入站 bind/listen 无授权事件);直调
+      `sandbox_init` 传内联 SBPL 属未文档行为(SDK 头文件只承诺
+      `SANDBOX_NAMED`),仅作 CLI 缺失时的 L1 后备;虚拟化归「强隔离档」
+      而非进程级后继。基线实测:本机 macOS 26.6.2 上 sandbox-exec 仍为
+      platform 签名二进制、系统携带 511 个 `.sb` profile,`application.sb`
+      即 App Sandbox 的落地形态。评估同时固化「机制移除/语义静默变化 →
+      fail-closed」的可观测信号与动作,能力报告口径不变。
+- [ ] **sandbox-exec 消失预案落地**(源自上条评估的 L1):探针记录机制
+      基线(存在性/平台签名/OS 版本),并在 supervisor pre-exec 钩子内增加
+      直调 `sandbox_init` 的内联 profile 后备路径(应用后功能自检、失败即
+      中止),仅当 CLI 路径不可用时启用。现阶段 macOS 无移除信号,按需排期。
 - [ ] **读路径收敛评估**:Seatbelt deny-write 模式下读路径无法按路径
       收敛(`deny_host_paths` fail-closed);白名单化 file-read 需维护
       完整系统路径清单,收益/成本待评估后决定是否实施。
@@ -159,6 +176,9 @@
   `docs/windows-provider.md` 的「边界与已知特性」记录了仍在的边界(无根
   重映射、无网络 capability、授权不回滚、系统树默认可读、可执行文件祖先
   目录需容器可遍历、限值事件依赖内核上报、CPU rate 为节流不产生事件)。
+- 2026-11-30 **第二节首项完成**:sandbox-exec 替代方案评估落地为独立文档,
+  结论为维持 Seatbelt;由评估派生「消失预案」一项(L1 后备),其余两项
+  (读路径收敛、看门狗收紧)按原顺序保留。
 - 代码中无 TODO/FIXME/XXX 注释残留(已全量 grep 确认),所有待办均
   汇聚在文档层。
 - 能力报告原则:以上能力项完成并验证前,Provider 如实上报

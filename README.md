@@ -89,7 +89,10 @@ Windows Provider：[docs/windows-provider.md](docs/windows-provider.md)。
 
 ⚠️ = 反应式执行（有超调窗口，诊断明示）；macOS CPU 配额无强制机制，降级为
 告警并明示（cpu_time 经 rlimit 仍强制）。任一平台缺失被请求的隔离机制时，
-策略请求 fail-closed 拒绝。
+策略请求 fail-closed 拒绝。macOS 的 Seatbelt 机制虽被 Apple 标记弃用，但
+仍是该平台唯一可行的进程级边界：替代方案（App Sandbox / Endpoint Security /
+虚拟化）已完成评估，结论与迁移判据见
+[docs/macos-sandbox-alternative-evaluation.md](docs/macos-sandbox-alternative-evaluation.md)。
 
 ## 安全特性
 
@@ -115,6 +118,7 @@ SIGCHLD 竞争。详见 [docs/testing.md](docs/testing.md)。
 - [生命周期](docs/lifecycle.md)
 - [Linux Provider](docs/linux-provider.md)
 - [macOS Provider](docs/macos-provider.md) / [Windows Provider](docs/windows-provider.md)
+- [macOS 沙箱机制后继方案评估](docs/macos-sandbox-alternative-evaluation.md)
 - [测试体系](docs/testing.md)
 - [开发计划与进度](docs/development-plan.md)
 

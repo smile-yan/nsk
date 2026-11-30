@@ -57,8 +57,16 @@ strict profile 拒绝。
 
 ## 后续方向
 
-- Endpoint Security / App Sandbox 契约范围评估（若 Apple 移除
-  sandbox-exec 需替代方案）；
+- ~~Endpoint Security / App Sandbox 契约范围评估~~：2026-11-30 已完成，
+  见 [macos-sandbox-alternative-evaluation.md](macos-sandbox-alternative-evaluation.md)。
+  结论：**保持 sandbox-exec 作为 PoC 级边界**——App Sandbox 需编译期
+  签名绑定容器、无法表达运行期路径作用域与 `LoopbackOnly`，不适用；
+  Endpoint Security 文件域可替代但需 root + Apple 授予的受限
+  entitlement + 签名 bundle，且网络域无文档化授权事件（入站 `bind`/
+  `listen` 无授权），仅列为 L2 预案；直调 `sandbox_init` 传内联 SBPL
+  属未文档行为，只能作 CLI 缺失时的后备（L1）；虚拟化属强隔离档而非
+  进程级后继。评估同时把"机制被移除/语义静默变化"的可观测信号与降级
+  动作固化下来（fail-closed 语义不变）。
 - 读路径收敛（白名单化 file-read）需要维护完整系统路径清单，收益/成本
   待评估；
 - 看门狗超调窗口收紧（更短轮询 / kqueue 事件）。
