@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 authors.workspace = true
+repository.workspace = true
 description = "NSK nsk-scheduler"
 
 [dependencies]
@@ -14,10 +15,10 @@ tokio = { workspace = true }
 tokio-util = { workspace = true }
 tracing = { workspace = true }
 serde = { workspace = true }
-nsk-provider = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+nsk-provider = { workspace = true }
 
 [lints]
 workspace = true

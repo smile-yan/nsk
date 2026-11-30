@@ -5,21 +5,23 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 authors.workspace = true
+repository.workspace = true
 description = "NSK nsk-provider-linux"
 
 [dependencies]
 nsk-core = { workspace = true }
-nsk-policy = { workspace = true }
 nsk-provider = { workspace = true }
 nsk-supervisor = { workspace = true }
 nsk-resource = { workspace = true }
 nsk-workspace = { workspace = true }
 async-trait = { workspace = true }
 serde = { workspace = true }
-serde_json = { workspace = true }
 tokio = { workspace = true }
-tokio-util = { workspace = true }
 tracing = { workspace = true }
+
+# Namespaces/seccomp/pidfd work goes through libc, which does not exist off
+# Unix; the crate still type-checks on Windows through its stub path.
+[target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
 
 [dev-dependencies]

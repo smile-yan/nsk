@@ -8,16 +8,18 @@ authors.workspace = true
 description = "NSK usage examples — runnable, compile-checked scenarios"
 publish = false
 
-[dependencies]
-nsk-core = { workspace = true }
+# Every target in this crate is an example, and examples are dev targets, so
+# the whole dependency set belongs to the dev graph. Keeping them in
+# `[dependencies]` would claim a published runtime dependency set that this
+# crate never exposes (it has no lib/bin target).
+[dev-dependencies]
 nsk-cli = { workspace = true }
+nsk-core = { workspace = true }
 nsk-runtime = { workspace = true }
 nsk-scheduler = { workspace = true }
-tokio = { workspace = true }
 serde_json = { workspace = true }
-
-[dev-dependencies]
 tempfile = { workspace = true }
+tokio = { workspace = true }
 
 [lints]
 workspace = true

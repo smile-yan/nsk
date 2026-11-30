@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 authors.workspace = true
+repository.workspace = true
 description = "NSK macOS provider (Seatbelt sandbox-exec PoC)"
 
 [dependencies]
@@ -13,17 +14,15 @@ nsk-policy = { workspace = true }
 nsk-provider = { workspace = true }
 nsk-supervisor = { workspace = true }
 nsk-resource = { workspace = true }
-nsk-workspace = { workspace = true }
 
 async-trait = { workspace = true }
-libc = { workspace = true }
-serde = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
 nsk-runtime = { workspace = true }
+nsk-workspace = { workspace = true }
 
 [lints]
 workspace = true

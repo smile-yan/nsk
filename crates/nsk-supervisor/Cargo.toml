@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 authors.workspace = true
+repository.workspace = true
 description = "NSK nsk-supervisor"
 
 [dependencies]
@@ -14,6 +15,10 @@ serde = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 tracing = { workspace = true }
+
+# killpg/getpgid/rusage and the rlimit plumbing are Unix-only; Windows uses
+# Job Objects instead, so libc must not be claimed there.
+[target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
 
 [dev-dependencies]

@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 authors.workspace = true
+repository.workspace = true
 description = "NSK Windows provider (Job Objects MVP)"
 
 [dependencies]
@@ -12,8 +13,6 @@ nsk-core = { workspace = true }
 nsk-policy = { workspace = true }
 nsk-provider = { workspace = true }
 nsk-supervisor = { workspace = true }
-nsk-resource = { workspace = true }
-nsk-workspace = { workspace = true }
 
 async-trait = { workspace = true }
 serde = { workspace = true }
@@ -39,6 +38,7 @@ tempfile = { workspace = true }
 tokio = { workspace = true }
 nsk-runtime = { workspace = true }
 nsk-supervisor = { workspace = true }
+nsk-workspace = { workspace = true }
 
 [lints]
 workspace = true

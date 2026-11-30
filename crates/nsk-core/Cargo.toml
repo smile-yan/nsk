@@ -5,15 +5,18 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 authors.workspace = true
+repository.workspace = true
 description = "NSK core: platform-independent types, policy, state machine, results, errors, capabilities"
 
 [dependencies]
 serde = { workspace = true }
-serde_json = { workspace = true }
 thiserror = { workspace = true }
 uuid = { workspace = true }
 
+# serde_json is only exercised by round-trip unit tests, so it belongs to the
+# dev graph rather than the published dependency set.
 [dev-dependencies]
+serde_json = { workspace = true }
 tempfile = { workspace = true }
 
 [lints]

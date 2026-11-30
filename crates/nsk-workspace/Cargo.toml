@@ -5,15 +5,20 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 authors.workspace = true
+repository.workspace = true
 description = "NSK nsk-workspace"
 
 [dependencies]
 nsk-core = { workspace = true }
 serde = { workspace = true }
-tempfile = { workspace = true }
 tracing = { workspace = true }
 thiserror = { workspace = true }
+
+# tempfile and serde_json only back the unit tests (sandbox roots, cleanup
+# sweeps, mount-plan round-trips).
+[dev-dependencies]
 serde_json = { workspace = true }
+tempfile = { workspace = true }
 
 [lints]
 workspace = true
