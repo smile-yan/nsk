@@ -116,11 +116,11 @@ fn container_spec(cwd: &std::path::Path, script: &str) -> ProcessSpec {
     let mut spec = ProcessSpec::new("cmd.exe").arg("/C").arg(script);
     // The child runs with the directory under test as its CWD and uses
     // plain relative names, so no command line carries a quoted path (cmd
-    // does not follow MSVCRT quote rules) and no batch file is involved. A
-    // batch script in the granted dir was readable via `type` yet
-    // `cmd /C <script.bat>` still exited 1 with "Access is denied."
-    // (Windows CI, 2026-11-30), so the refusal is cmd's batch execution
-    // itself; driving inline commands sidesteps it entirely.
+    // does not follow MSVCRT quote rules) and no batch file is involved.
+    // With an *ungranted* CWD, `cmd /C <script.bat>` was refused with
+    // "Access is denied." even though `type` read the same script (Windows
+    // CI, 2026-11-30); an accessible CWD plus inline commands avoids that
+    // cmd-side failure mode entirely.
     spec.cwd = Some(cwd.to_path_buf());
     // CreateProcess rejects a custom environment block without SystemRoot
     // (ERROR_ENVVAR_NOT_FOUND, 203).
@@ -216,20 +216,28 @@ async fn filesystem_boundary_denies_outside_and_allows_granted() {
 
     let root = tempfile::tempdir().expect("tempdir");
     let granted = root.path().join("granted");
+    let granted_sibling = root.path().join("granted2");
     let denied = root.path().join("denied");
     std::fs::create_dir_all(&granted).unwrap();
+    std::fs::create_dir_all(&granted_sibling).unwrap();
     std::fs::create_dir_all(&denied).unwrap();
     // Conjunctive AppContainer check: without this grant (DACL ACE + Low
     // mandatory label) even the owning user's files are unreachable from
     // inside the container.
     grant_access(&granted, &profile).expect("grant container SID on granted dir");
+    grant_access(&granted_sibling, &profile).expect("grant container SID on sibling dir");
     dump_acl("granted", &granted);
 
     // The child runs with the granted dir as its CWD and writes with
     // plain relative names: no quoted path ever reaches cmd (which does
     // not follow MSVCRT quote rules) and no batch file is involved.
     let ok_marker = granted.join("ok.txt");
+    let sibling_marker = granted_sibling.join("ok2.txt");
     let denied_target = denied.join("escape.tmp");
+    let sibling_rel = format!(
+        "..\\{}\\ok2.txt",
+        granted_sibling.file_name().unwrap().to_string_lossy()
+    );
     let denied_rel = format!(
         "..\\{}\\escape.tmp",
         denied.file_name().unwrap().to_string_lossy()
@@ -253,10 +261,26 @@ async fn filesystem_boundary_denies_outside_and_allows_granted() {
         .unwrap_or_else(|e| panic!("write control produced no readable file: {e}"));
     assert!(content.contains("nsk"));
 
+    // Control 3: the same `..`-relative form the denial uses, but aimed at
+    // a *granted* sibling. This proves `..` traversal and sibling lookup
+    // work from inside the container, so the refusal below can only come
+    // from the missing grant on the denied dir — not from an unresolvable
+    // path.
+    ac_ok(
+        &profile,
+        &granted,
+        "write-granted-sibling",
+        &format!("echo nsk>{sibling_rel}"),
+    )
+    .await;
+    assert!(
+        sibling_marker.exists(),
+        "the granted sibling write reported exit 0 but produced no file: {}",
+        sibling_marker.display()
+    );
+
     // The security assertion: the same write one directory up — a sibling
-    // the container SID was never granted — must be denied. `write-granted`
-    // proved the command form and CWD resolution work, so an absent file
-    // here is an access denial, not a mistyped path.
+    // the container SID was never granted — must be denied.
     let (info, out, err) =
         run_container(&profile, &granted, &format!("echo nsk>{denied_rel}")).await;
     assert!(

@@ -535,24 +535,27 @@ pub fn grant_access(
 ///
 /// 1. create a throwaway profile (unique per caller process),
 /// 2. create a granted scope (fresh user-owned directory that receives
-///    [`grant_access`]) and a denied scope (sibling directory that
-///    receives nothing),
+///    [`grant_access`]), a second granted scope reachable only through
+///    `..`, and a denied scope (a sibling that receives nothing),
 /// 3. spawn a *suspended* `cmd` child with the granted scope as its CWD
 ///    and have it write a marker with a relative file name — the positive
 ///    control; while suspended the parent queries its token and requires
 ///    `TokenIsAppContainer` (the child cannot spoof it),
 /// 4. require the marker to exist (otherwise the machinery is broken and
 ///    a missing out-of-scope file would mean nothing),
-/// 5. spawn a second child the same way and have it attempt the same
-///    write one directory up, into the denied scope; require the file to
-///    be absent and the child to report a non-zero exit.
+/// 5. write through `..` into the granted sibling and require success —
+///    the same relative form the denial uses, proving parent traversal
+///    works so the denial is attributable to the missing grant,
+/// 6. spawn a child the same way and have it attempt that write into the
+///    denied scope; require the file to be absent and the child to report
+///    a non-zero exit.
 ///
 /// Inline `cmd /C` commands with the CWD under test are used instead of a
-/// batch script: a batch file in the granted scope was readable via `type`
-/// yet `cmd /C <script.bat>` still exited 1 with "Access is denied."
-/// (Windows CI, 2026-11-30), so the refusal is cmd's batch execution
-/// itself. Relative names also avoid the command-line quoting layer (cmd
-/// does not follow MSVCRT quote rules).
+/// batch script: with an ungranted CWD, `cmd /C <script.bat>` was refused
+/// with "Access is denied." even though `type` read the same script
+/// (Windows CI, 2026-11-30). Inline relative commands avoid that failure
+/// mode and the command-line quoting layer too (cmd does not follow
+/// MSVCRT quote rules).
 ///
 /// Any failure is returned honestly; the caller reports the boundary as
 /// unverified and keeps every dependent capability `Unsupported`
@@ -594,6 +597,15 @@ async fn verify_inner(profile: &AppContainerProfile) -> Result<(), SandboxError>
     // control write. A grant the child provably uses is what makes the
     // out-of-scope denial below meaningful.
     let granted_dir = std::env::temp_dir().join(format!("nsk-ac-probe-granted-{unique}"));
+    // A second granted directory, reachable only through `..` — the same
+    // relative form the denial uses. Writing here must succeed, which
+    // proves parent traversal works and pins the denial on the missing
+    // grant, not on an unresolvable path.
+    let granted_sibling = std::env::temp_dir().join(format!("nsk-ac-probe-granted2-{unique}"));
+    let granted_sibling_name = granted_sibling
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
     let cleanup = |dirs: &[&std::path::PathBuf]| {
         for d in dirs {
             let _ = std::fs::remove_dir_all(d);
@@ -606,28 +618,67 @@ async fn verify_inner(profile: &AppContainerProfile) -> Result<(), SandboxError>
             granted_dir.display()
         )));
     }
-    if let Err(e) = grant_access(&granted_dir, profile) {
+    if let Err(e) = std::fs::create_dir_all(&granted_sibling) {
         cleanup(&[&denied_dir, &granted_dir]);
+        return Err(SandboxError::Isolation(format!(
+            "probe dir {} unusable: {e}",
+            granted_sibling.display()
+        )));
+    }
+    if let Err(e) = grant_access(&granted_dir, profile) {
+        cleanup(&[&denied_dir, &granted_dir, &granted_sibling]);
+        return Err(e);
+    }
+    if let Err(e) = grant_access(&granted_sibling, profile) {
+        cleanup(&[&denied_dir, &granted_dir, &granted_sibling]);
         return Err(e);
     }
 
     let marker = granted_dir.join("ran.tmp");
+    let sibling_marker = granted_sibling.join("ran2.tmp");
     let denied_target = denied_dir.join("probe.tmp");
 
     // Positive control first: the same command form and CWD the denial
     // step uses, but writing inside the granted scope.
-    if let Err(e) = run_container_child(profile, &granted_dir, "echo nsk>ran.tmp").await {
-        cleanup(&[&denied_dir, &granted_dir]);
-        return Err(e);
+    let positive_exit = match run_container_child(profile, &granted_dir, "echo nsk>ran.tmp").await {
+        Ok(code) => code,
+        Err(e) => {
+            cleanup(&[&denied_dir, &granted_dir, &granted_sibling]);
+            return Err(e);
+        }
+    };
+    if positive_exit != Some(0) || !marker.exists() {
+        cleanup(&[&denied_dir, &granted_dir, &granted_sibling]);
+        return Err(SandboxError::Isolation(format!(
+            "AppContainer child failed to write inside its *granted* scope (exit \
+             {positive_exit:?}) — the probe machinery (grant, cwd or command) is broken, so \
+             the denial result would be meaningless"
+        )));
     }
-    if !marker.exists() {
-        cleanup(&[&denied_dir, &granted_dir]);
-        return Err(SandboxError::Isolation(
-            "AppContainer child failed to write inside its *granted* scope — the probe \
-             machinery (grant, cwd or command) is broken, so the denial result would be \
-             meaningless"
-                .into(),
-        ));
+
+    // Second control: the same `..`-relative form the denial uses, aimed
+    // at a granted sibling. If this fails, `..` resolution (not the
+    // boundary) is what the denial would have measured.
+    let sibling_exit = match run_container_child(
+        profile,
+        &granted_dir,
+        &format!("echo nsk>..\\{granted_sibling_name}\\ran2.tmp"),
+    )
+    .await
+    {
+        Ok(code) => code,
+        Err(e) => {
+            cleanup(&[&denied_dir, &granted_dir, &granted_sibling]);
+            return Err(e);
+        }
+    };
+    if sibling_exit != Some(0) || !sibling_marker.exists() {
+        cleanup(&[&denied_dir, &granted_dir, &granted_sibling]);
+        return Err(SandboxError::Isolation(format!(
+            "AppContainer child failed to write into a *granted* sibling through `..` (exit \
+             {sibling_exit:?}) — the probe machinery (grant, cwd or traversal) is broken, so \
+             the denial result would be meaningless"
+        )));
     }
 
     // The security assertion: the same write one directory up, into a
@@ -641,12 +692,12 @@ async fn verify_inner(profile: &AppContainerProfile) -> Result<(), SandboxError>
     {
         Ok(code) => code,
         Err(e) => {
-            cleanup(&[&denied_dir, &granted_dir]);
+            cleanup(&[&denied_dir, &granted_dir, &granted_sibling]);
             return Err(e);
         }
     };
     let denied_write_happened = denied_target.exists();
-    cleanup(&[&denied_dir, &granted_dir]);
+    cleanup(&[&denied_dir, &granted_dir, &granted_sibling]);
 
     if denied_write_happened {
         return Err(SandboxError::Isolation(
