@@ -204,6 +204,7 @@ impl WindowsProvider {
             stdin: spec.command.stdin.clone(),
             process_group: false,
             rlimits: Vec::new(),
+            inline_sandbox: None,
         };
         Ok((plan, job_limits))
     }

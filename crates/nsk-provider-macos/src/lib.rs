@@ -13,6 +13,14 @@
 //!   Apple has deprecated `sandbox-exec`; the boundary is therefore
 //!   PoC-grade and reported as such (§12.2: never rely on unverified or
 //!   private APIs).
+//! * **Mechanism gate + L1 fallback** — the probe records a baseline
+//!   (presence, platform signature, OS) and *also* verifies an in-process
+//!   path that applies the same profile with `sandbox_init` in the
+//!   supervisor's pre-exec hook. That path is used only when the CLI is
+//!   unavailable (Apple removed it while the kernel mechanism survived), and
+//!   every spawn self-checks itself before `exec` (a writable canary aborts
+//!   the child). See `docs/macos-provider.md` and
+//!   `docs/macos-sandbox-alternative-evaluation.md` §6.
 //! * **Resource control** — reliable rlimits (`NOFILE` / `FSIZE` / `CPU`)
 //!   via the supervisor pre-exec hook, plus **reactive watchdogs**
 //!   ([`watchdog`]) for memory and process-count limits (macOS has no
@@ -46,7 +54,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use tracing::debug;
+use tracing::{debug, warn};
 
 use nsk_core::capability::PlatformCapabilities;
 use nsk_core::diagnostic::{Diagnostic, codes};
@@ -58,7 +66,7 @@ use nsk_provider::traits::{
 };
 use nsk_resource::limits::RlimitSpec;
 
-use crate::probe::{find_sandbox_exec, probe_capabilities};
+use crate::probe::{MacOSProbeReport, SeatbeltPath, find_sandbox_exec, probe};
 #[cfg(target_os = "macos")]
 use crate::watchdog::{WatchdogConfig, WatchdogEvidence, WatchdogLimits, spawn_watchdog};
 
@@ -73,6 +81,10 @@ pub struct MacOSProviderConfig {
     /// Create `<workspace>/tmp` and point `TMPDIR` at it (keeps temp writes
     /// inside the workspace write-allow-list).
     pub tmpdir_in_workspace: bool,
+    /// Force the L1 in-process fallback (`sandbox_init` + inline profile)
+    /// even when `sandbox-exec` verifies. Operational escape hatch, and the
+    /// only way to exercise the fallback on a host where the CLI still works.
+    pub prefer_inline_fallback: bool,
 }
 
 impl Default for MacOSProviderConfig {
@@ -82,6 +94,7 @@ impl Default for MacOSProviderConfig {
             #[cfg(target_os = "macos")]
             watchdog: WatchdogConfig::default(),
             tmpdir_in_workspace: true,
+            prefer_inline_fallback: false,
         }
     }
 }
@@ -123,7 +136,7 @@ impl ProviderResources for MacOSResources {
 #[derive(Debug, Clone)]
 pub struct MacOSProvider {
     config: MacOSProviderConfig,
-    probe_cache: Arc<tokio::sync::OnceCell<PlatformCapabilities>>,
+    probe_cache: Arc<tokio::sync::OnceCell<Arc<MacOSProbeReport>>>,
 }
 
 impl MacOSProvider {
@@ -140,11 +153,53 @@ impl MacOSProvider {
 
     /// Capabilities, probed once per provider instance.
     pub async fn capabilities(&self) -> Result<PlatformCapabilities, SandboxError> {
+        Ok(self.probe_report().await?.capabilities.clone())
+    }
+
+    /// Full probe report (capability table + mechanism baseline + per-path
+    /// verdicts), probed once per provider instance.
+    pub async fn probe_report(&self) -> Result<Arc<MacOSProbeReport>, SandboxError> {
         Ok(self
             .probe_cache
-            .get_or_init(|| async move { probe_capabilities().await })
+            .get_or_init(|| async { Arc::new(probe().await) })
             .await
             .clone())
+    }
+
+    /// Which application path to use for this sandbox (§6 L0/L1 of the
+    /// mechanism evaluation): the documented CLI when it verifies, the
+    /// in-process fallback only when it does not. Never a silent degrade.
+    fn seatbelt_path(&self, report: &MacOSProbeReport) -> Result<SeatbeltPath, SandboxError> {
+        if self.config.prefer_inline_fallback {
+            return if report.inline_available() {
+                Ok(SeatbeltPath::Inline)
+            } else {
+                Err(SandboxError::CapabilityInsufficient {
+                    code: codes::ISOLATION_FAILED.to_string(),
+                    message: format!(
+                        "inline Seatbelt fallback was requested but did not verify on this host: {}",
+                        report
+                            .inline_detail
+                            .as_deref()
+                            .unwrap_or("see probe diagnostics")
+                    ),
+                })
+            };
+        }
+        report
+            .path()
+            .ok_or_else(|| SandboxError::CapabilityInsufficient {
+                code: codes::ISOLATION_FAILED.to_string(),
+                message: format!(
+                    "no macOS sandbox mechanism verified: sandbox-exec {:?}{}",
+                    report.launcher.status,
+                    report
+                        .inline_detail
+                        .as_deref()
+                        .map(|d| format!("; in-process fallback: {d}"))
+                        .unwrap_or_default()
+                ),
+            })
     }
 
     /// Resolve the launcher path (explicit config, PATH, `/usr/bin`).
@@ -157,10 +212,16 @@ impl MacOSProvider {
     }
 
     /// Build the execution plan (unit-testable core of `prepare`).
+    ///
+    /// `path` selects *how* the profile reaches the kernel: through the
+    /// `sandbox-exec` CLI (L0) or through the supervisor's pre-exec
+    /// `sandbox_init` hook (L1). Both carry the same SBPL source, so the
+    /// boundary is identical — only the carrier differs.
     fn build_execution_plan(
         &self,
         ctx: &PrepareContext,
-        launcher: &Path,
+        path: SeatbeltPath,
+        launcher: Option<&Path>,
     ) -> Result<ExecutionPlan, SandboxError> {
         let spec = &ctx.spec;
         let policy = &ctx.policy;
@@ -227,11 +288,41 @@ impl MacOSProvider {
             env.push((var.key.clone(), var.value.clone()));
         }
 
-        let mut argv = vec![launcher.display().to_string(), "-p".into(), profile.source];
-        argv.push(spec.command.executable.display().to_string());
+        let mut command_argv = vec![spec.command.executable.display().to_string()];
         for a in &spec.command.args {
-            argv.push(a.to_string_lossy().to_string());
+            command_argv.push(a.to_string_lossy().to_string());
         }
+
+        let (argv, inline_sandbox) = match path {
+            SeatbeltPath::Cli => {
+                let launcher = launcher.ok_or_else(|| {
+                    SandboxError::Isolation(
+                        "sandbox-exec path missing for the CLI path (probe/launcher mismatch)"
+                            .into(),
+                    )
+                })?;
+                let mut argv = vec![
+                    launcher.display().to_string(),
+                    "-p".into(),
+                    profile.source.clone(),
+                ];
+                argv.extend(command_argv);
+                (argv, None)
+            }
+            SeatbeltPath::Inline => {
+                // The self-check needs a path that the profile *must* deny.
+                // Without one the spawn still runs the profile, but the
+                // per-spawn proof is missing — recorded by `prepare`.
+                let canary = self_check_canary(&workspace_root, &writable);
+                (
+                    command_argv,
+                    Some(nsk_supervisor::inline_sandbox::InlineSandbox {
+                        profile: profile.source.clone(),
+                        self_check_path: canary,
+                    }),
+                )
+            }
+        };
 
         // Reliable rlimits only (NOFILE/FSIZE/CPU); memory/process limits
         // are enforced by the watchdogs (see caps report + resolver).
@@ -251,6 +342,7 @@ impl MacOSProvider {
             stdin: spec.command.stdin.clone(),
             process_group: true,
             rlimits,
+            inline_sandbox,
         })
     }
 
@@ -273,6 +365,34 @@ impl MacOSProvider {
             max_processes: processes,
         }
     }
+}
+
+/// Pick the negative-control path for the inline self-check.
+///
+/// Requirement: a directory the caller can otherwise write to (world-writable
+/// system temp dirs) that lies **outside** every write-allowed path — inside
+/// one, a successful create would prove nothing. `None` means no such place
+/// exists (workspace == `/private/var/tmp`), in which case the spawn still
+/// applies the profile but loses its per-spawn proof; `prepare` says so.
+fn self_check_canary(workspace_root: &Path, writable: &[PathBuf]) -> Option<PathBuf> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    let allowed =
+        |p: &Path| p.starts_with(workspace_root) || writable.iter().any(|w| p.starts_with(w));
+    // Canonical candidates only: SBPL matches resolved paths, and `/tmp` is a
+    // symlink to `/private/tmp` on macOS.
+    ["/private/var/tmp", "/private/tmp"]
+        .iter()
+        .map(Path::new)
+        .find(|dir| dir.is_dir() && !allowed(dir))
+        .map(|dir| {
+            dir.join(format!(
+                "nsk-inline-selfcheck-{}-{}",
+                std::process::id(),
+                SEQ.fetch_add(1, Ordering::Relaxed)
+            ))
+        })
 }
 
 fn canonicalize_or(path: &Path, what: &str) -> Result<PathBuf, SandboxError> {
@@ -302,11 +422,18 @@ impl SandboxProvider for MacOSProvider {
     }
 
     async fn prepare(&self, ctx: PrepareContext) -> Result<PreparedSandbox, SandboxError> {
-        let caps = self.capabilities().await?;
+        let report = self.probe_report().await?;
+        let caps = &report.capabilities;
         let mut diagnostics: Vec<Diagnostic> = Vec::new();
 
-        let launcher = self.launcher()?;
-        let plan = self.build_execution_plan(&ctx, &launcher)?;
+        // L0 when the CLI verifies, L1 otherwise; both are functionally
+        // verified by the probe, so the choice is never a guess.
+        let path = self.seatbelt_path(&report)?;
+        let launcher = match path {
+            SeatbeltPath::Cli => Some(self.launcher()?),
+            SeatbeltPath::Inline => None,
+        };
+        let plan = self.build_execution_plan(&ctx, path, launcher.as_deref())?;
 
         // Record what the applied policy actually relies on (§6.4).
         if !ctx.policy.requested.isolation.isolate_filesystem {
@@ -335,19 +462,51 @@ impl SandboxProvider for MacOSProvider {
                 ));
             }
         }
+        if path == SeatbeltPath::Inline {
+            // §6 L1: replacing the carrier must be loud — the isolation is
+            // real (same SBPL, same kernel MACF), but it rides an
+            // undocumented API, so it is reported like any other degradation.
+            warn!(
+                sandbox = %ctx.id,
+                "isolation via the in-process sandbox_init fallback: sandbox-exec unavailable"
+            );
+            diagnostics.push(Diagnostic::warning(
+                codes::ISOLATION_DEGRADED,
+                "filesystem/network isolation applied through the in-process Sandbox fallback \
+                 (sandbox_init with an inline profile): sandbox-exec is unavailable on this host. \
+                 The boundary is the same deny-by-default SBPL; the API is undocumented, so this \
+                 is not an official-support claim"
+                    .to_string(),
+            ));
+            if plan
+                .inline_sandbox
+                .as_ref()
+                .is_some_and(|i| i.self_check_path.is_none())
+            {
+                diagnostics.push(Diagnostic::warning(
+                    codes::ISOLATION_DEGRADED,
+                    "inline fallback self-check skipped: no write-denied canary location is \
+                     available next to this sandbox (workspace covers the system temp dirs); \
+                     the profile is applied, but this spawn carries no post-apply proof"
+                        .to_string(),
+                ));
+            }
+        }
         if !caps.isolation.filesystem_isolation.is_available() {
             // Defense in depth: the resolver should already have refused.
             return Err(SandboxError::CapabilityInsufficient {
                 code: codes::ISOLATION_FAILED.to_string(),
-                message: "Seatbelt launcher not verified functional; refusing to spawn \
-                          (see probe diagnostics)"
+                message: "no macOS sandbox mechanism verified (sandbox-exec CLI and the \
+                          in-process fallback both failed); refusing to spawn (see probe \
+                          diagnostics)"
                     .into(),
             });
         }
 
         debug!(
             sandbox = %ctx.id,
-            launcher = %launcher.display(),
+            path = ?path,
+            launcher = %launcher.as_ref().map(|l| l.display().to_string()).unwrap_or_else(|| "inline(sandbox_init)".into()),
             "macOS sandbox prepared (Seatbelt profile)"
         );
         Ok(PreparedSandbox {
@@ -432,6 +591,8 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
     // Used only by macOS-gated tests below (no dead code on Linux CI).
+    #[cfg(target_os = "macos")]
+    use crate::probe::probe_capabilities;
     #[cfg(target_os = "macos")]
     use nsk_core::capability::CapabilityStatus;
     #[cfg(target_os = "macos")]
@@ -590,6 +751,111 @@ mod tests {
         assert_eq!(limits.memory_bytes, Some(256 * 1024 * 1024));
         // Processes: resolver picks the watchdog rung on macOS → armed.
         assert_eq!(limits.max_processes, Some(16));
+    }
+
+    /// Inline path: the plan carries the profile instead of a launcher, and
+    /// targets the command directly. Runs only where the fallback verified —
+    /// inside a nested sandbox (docs/testing.md) it is legitimately absent.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn prepare_uses_inline_path_when_forced() {
+        let p = MacOSProvider::with_config(MacOSProviderConfig {
+            prefer_inline_fallback: true,
+            ..MacOSProviderConfig::default()
+        });
+        let report = p.probe_report().await.unwrap();
+        if !report.inline_available() {
+            eprintln!(
+                "skipping: inline fallback not verified here ({:?})",
+                report.inline_detail
+            );
+            return;
+        }
+        let caps = report.capabilities.clone();
+        let spec = spec_with(macos_policy());
+        let eff = nsk_policy::effective::resolve(&spec, &caps).unwrap();
+        let ws = nsk_workspace::manager::WorkspaceManager::with_defaults()
+            .prepare(&spec.workspace, &spec.id)
+            .unwrap();
+        let prepared = p
+            .prepare(PrepareContext {
+                id: spec.id,
+                spec,
+                policy: Arc::new(eff),
+                workspace: Arc::new(ws),
+            })
+            .await
+            .expect("inline path must prepare");
+
+        // No launcher in argv: the command runs directly, sandboxed pre-exec.
+        assert_eq!(prepared.plan.argv[0], "/bin/echo");
+        assert!(
+            !prepared
+                .plan
+                .argv
+                .iter()
+                .any(|a| a.ends_with("sandbox-exec"))
+        );
+        let inline = prepared
+            .plan
+            .inline_sandbox
+            .as_ref()
+            .expect("inline profile must be carried by the plan");
+        assert!(inline.profile.starts_with("(version 1)"));
+        assert!(!inline.profile.contains("allow default"));
+        // The self-check must point outside every write-allowed path,
+        // otherwise a successful create would prove nothing.
+        if let Some(canary) = &inline.self_check_path {
+            let text = canary.display().to_string();
+            assert!(
+                text.starts_with("/private/var/tmp") || text.starts_with("/private/tmp"),
+                "unexpected canary location: {text}"
+            );
+        }
+    }
+
+    /// Forcing the fallback where it did not verify must fail closed, not
+    /// silently fall back to the CLI.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn forced_inline_path_without_verification_is_refused() {
+        let p = MacOSProvider::with_config(MacOSProviderConfig {
+            prefer_inline_fallback: true,
+            ..MacOSProviderConfig::default()
+        });
+        let report = p.probe_report().await.unwrap();
+        if report.inline_available() {
+            eprintln!("skipping: this host verifies the inline fallback");
+            return;
+        }
+        let err = p
+            .seatbelt_path(&report)
+            .expect_err("forced inline path must be refused when unverified");
+        assert!(err.to_string().contains("inline Seatbelt fallback"));
+    }
+
+    /// The self-check canary must never land inside a write-allowed path.
+    #[test]
+    fn self_check_canary_avoids_write_allowed_paths() {
+        let workspace = PathBuf::from("/private/var/tmp/nsk-ws");
+        let writable = vec![PathBuf::from("/private/var/tmp/nsk-ws/extra")];
+        if let Some(canary) = self_check_canary(&workspace, &writable) {
+            assert!(!canary.starts_with(&workspace), "canary inside workspace");
+            assert!(
+                !writable.iter().any(|w| canary.starts_with(w)),
+                "canary inside a writable path"
+            );
+            assert!(
+                canary
+                    .file_name()
+                    .is_some_and(|n| n.to_string_lossy().starts_with("nsk-inline-selfcheck-")),
+                "unexpected canary name: {}",
+                canary.display()
+            );
+        }
+        // A workspace covering the candidate dirs yields no canary: the caller
+        // records the missing proof instead of pretending.
+        assert!(self_check_canary(Path::new("/"), &[]).is_none());
     }
 
     /// Minimal synchronous helper for building a capability snapshot in

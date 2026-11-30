@@ -17,6 +17,7 @@
 
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
+pub mod inline_sandbox;
 pub mod monitor;
 pub mod output;
 pub mod process;
@@ -29,6 +30,7 @@ pub mod timer;
 #[cfg(target_os = "macos")]
 pub mod watchdog;
 
+pub use inline_sandbox::InlineSandbox;
 pub use monitor::{OutcomeReason, SupervisorConfig, SupervisorEvent};
 pub use output::{LimitCrossing, OutputBuffer, OutputSnapshot, OutputStream};
 pub use process::{ProcessSpec, SupervisedProcess};

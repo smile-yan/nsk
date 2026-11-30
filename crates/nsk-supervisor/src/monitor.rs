@@ -25,7 +25,7 @@ use nsk_core::result::ExitInfo;
 use nsk_resource::usage::LimitCrossing;
 
 use crate::output::{OutputShared, OutputStream, collect_stream};
-use crate::process::{ProcessSpec, SupervisedProcess, build_command};
+use crate::process::{ProcessSpec, SupervisedProcess};
 use crate::stdin::spawn_stdin_writer;
 use crate::terminate::{TerminateKind, escalate_group_termination};
 use crate::timer::Deadline;
@@ -181,10 +181,18 @@ pub fn spawn(
     spec: ProcessSpec,
     config: SupervisorConfig,
 ) -> Result<SupervisedProcess, SandboxError> {
-    let mut cmd = build_command(&spec)?;
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| SandboxError::Spawn(format!("{}: {e}", spec.display_command())))?;
+    let (mut cmd, inline_reason) = crate::process::build_command_diag(&spec)?;
+    let spawned = cmd.spawn();
+    // Drain the pre-exec diagnostic channel (macOS inline Seatbelt): the child
+    // has exec'd (immediate EOF) or died (reason + EOF), so this cannot block.
+    let reason = inline_reason.and_then(crate::inline_sandbox::InlineReason::after_spawn);
+    let mut child = spawned.map_err(|e| {
+        let detail = match reason {
+            Some(text) => format!(": {text}"),
+            None => String::new(),
+        };
+        SandboxError::Spawn(format!("{}: {e}{detail}", spec.display_command()))
+    })?;
     let pid = child.id().unwrap_or(0);
 
     let stdout = child

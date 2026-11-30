@@ -38,6 +38,11 @@ pub struct ProcessSpec {
     /// Extra `CreateProcess` flags (Windows only; e.g. `CREATE_SUSPENDED`
     /// so a provider can assign the child to a Job Object before resume).
     pub creation_flags: u32,
+    /// macOS: SBPL profile applied with `sandbox_init` in the pre-exec hook
+    /// (the L1 fallback used when `sandbox-exec` is unavailable; see
+    /// [`crate::inline_sandbox`]). `None` = no inline sandbox. On every other
+    /// platform a `Some` value is refused (fail-closed) rather than ignored.
+    pub inline_sandbox: Option<crate::inline_sandbox::InlineSandbox>,
 }
 
 impl ProcessSpec {
@@ -52,7 +57,16 @@ impl ProcessSpec {
             rlimits: Vec::new(),
             pre_open_files: Vec::new(),
             creation_flags: 0,
+            inline_sandbox: None,
         }
+    }
+
+    /// macOS: apply `inline` in the pre-exec hook (see [`InlineSandbox`]).
+    ///
+    /// [`InlineSandbox`]: crate::inline_sandbox::InlineSandbox
+    pub fn inline_sandbox(mut self, inline: crate::inline_sandbox::InlineSandbox) -> Self {
+        self.inline_sandbox = Some(inline);
+        self
     }
 
     /// Open `file` pre-exec and dup it onto `fd` (for launcher aux fds).
@@ -213,8 +227,27 @@ impl SupervisedProcess {
     }
 }
 
-/// Build a `tokio::process::Command` from a spec.
+/// Build a `tokio::process::Command` from a spec (test helper; production
+/// callers use [`build_command_diag`] so the macOS reason channel is drained).
+#[cfg(test)]
 pub(crate) fn build_command(spec: &ProcessSpec) -> Result<tokio::process::Command, SandboxError> {
+    build_command_diag(spec).map(|(cmd, _)| cmd)
+}
+
+/// Build the command plus the macOS pre-exec diagnostic channel (if any).
+///
+/// The inline-Seatbelt hook reports *why* it aborted through a pipe; std
+/// surfaces pre-exec failures to the parent as a bare errno, so the caller
+/// must drain [`crate::inline_sandbox::InlineReason`] right after `spawn()`.
+pub(crate) fn build_command_diag(
+    spec: &ProcessSpec,
+) -> Result<
+    (
+        tokio::process::Command,
+        Option<crate::inline_sandbox::InlineReason>,
+    ),
+    SandboxError,
+> {
     if spec.argv.is_empty() {
         return Err(SandboxError::Spawn("empty argv".into()));
     }
@@ -270,7 +303,27 @@ pub(crate) fn build_command(spec: &ProcessSpec) -> Result<tokio::process::Comman
         }
     }
 
-    Ok(cmd)
+    // Inline Seatbelt (L1 fallback): macOS only, and fail-closed everywhere
+    // else — running the command without the requested boundary is never an
+    // acceptable degradation (§2.4).
+    #[cfg(target_os = "macos")]
+    let inline_reason = match &spec.inline_sandbox {
+        Some(sb) => Some(crate::inline_sandbox::apply(&mut cmd, sb)?),
+        None => None,
+    };
+    #[cfg(not(target_os = "macos"))]
+    let inline_reason: Option<crate::inline_sandbox::InlineReason> = {
+        if spec.inline_sandbox.is_some() {
+            return Err(SandboxError::Spawn(
+                "inline Seatbelt profile requested but this platform cannot apply it; \
+                 refusing to run the command unsandboxed"
+                    .into(),
+            ));
+        }
+        None
+    };
+
+    Ok((cmd, inline_reason))
 }
 
 /// Open a file pre-exec and dup it onto a fixed fd.

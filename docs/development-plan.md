@@ -70,4 +70,9 @@
    （[macos-sandbox-alternative-evaluation.md](macos-sandbox-alternative-evaluation.md)，
    2026-11-30）：App Sandbox 不适用、Endpoint Security 仅列需 root +
    Apple entitlement 的 L2 预案、虚拟化归强隔离档，故**维持 Seatbelt**；
-   机制移除/语义变化由探针断言触发 fail-closed。
+   机制移除/语义变化由探针断言触发 fail-closed。评估派生的 L1 已落地
+   （2026-11-30）：探针每次记录机制基线（存在性/平台签名/OS 版本），并
+   同时功能验证一条进程内后备路径（pre-exec 直调 `sandbox_init` + 内联
+   SBPL，应用后以越权金丝雀自检，失败即中止），仅在 CLI 不可用时启用并
+   在诊断中标注「未经文档化」；已知约束见
+   [macos-provider.md](macos-provider.md)。

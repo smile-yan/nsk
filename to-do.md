@@ -102,10 +102,31 @@
       platform 签名二进制、系统携带 511 个 `.sb` profile,`application.sb`
       即 App Sandbox 的落地形态。评估同时固化「机制移除/语义静默变化 →
       fail-closed」的可观测信号与动作,能力报告口径不变。
-- [ ] **sandbox-exec 消失预案落地**(源自上条评估的 L1):探针记录机制
-      基线(存在性/平台签名/OS 版本),并在 supervisor pre-exec 钩子内增加
-      直调 `sandbox_init` 的内联 profile 后备路径(应用后功能自检、失败即
-      中止),仅当 CLI 路径不可用时启用。现阶段 macOS 无移除信号,按需排期。
+- [x] **sandbox-exec 消失预案落地(源自上条评估的 L1)**:2026-11-30 完成。
+      **机制基线**:探针每次记录 `sandbox-exec` 存在性、**平台签名**
+      (`codesign -d --verbose=2` 判 `Platform identifier=`)与 OS/架构
+      (`uname`),写入诊断(丢失平台签名升级为 `NSK1101` 降级),使「机制被
+      替换/降级」在 `doctor` 可见。**内联后备**:`nsk-supervisor` 新增
+      `inline_sandbox.rs`,在 pre-exec 钩子内直调
+      `sandbox_init(profile, 0, &err)` 应用同一份 SBPL;钩子在 `exec` 前
+      先应用、再以「写白名单之外的金丝雀必须创建失败」做**应用后功能自检**
+      (创建成功=profile 未生效→中止子进程),失败原因经专用管道回传父进程
+      (std 只回传 errno,否则「未生效」与「无权应用」无法区分)。
+      `ProcessSpec`/`ExecutionPlan` 承载内联 profile,非 macOS 平台请求即
+      fail-closed 拒绝(绝不无沙箱执行)。**启用条件**:CLI 验证通过时始终
+      走 CLI;后备仅在 CLI 缺失/自检不过时启用,`prepare` 诊断与日志标注
+      「经未文档化后备路径生效」,`MacOSProviderConfig::prefer_inline_fallback`
+      可强制走后备(唯一能在 CLI 可用的主机上测试后备的方式)。**探针不等
+      出事才验证**:每次探测都用真实 spawn 验证后备(内联 profile 下 `true`
+      可执行 + 越权 `touch` 被拒),两路径都失败才报 `Unsupported`/`Failed`。
+      测试:跨平台单测(serde 往返、canary 选取避开写白名单)+ macOS 单测
+      (基线含平台签名、两路径各自可用性、强制后备的计划形态/未验证即拒绝)
+      + `isolation_macos` 端到端(强制后备:工作区可写、越界写 EPERM;
+      无法应用沙箱的主机跳过)。已知约束如实记录:内联 SBPL 属未文档行为、
+      `sandbox_init` 非 async-signal-safe(钩子调用前不分配,残余风险与
+      L1.5 解法写在 macos-provider.md)、本会话处于沙箱内故成功分支待
+      macOS CI 验证。跨平台 326 项测试、Windows/Linux 目标
+      `cargo check` 与 clippy 通过。
 - [ ] **读路径收敛评估**:Seatbelt deny-write 模式下读路径无法按路径
       收敛(`deny_host_paths` fail-closed);白名单化 file-read 需维护
       完整系统路径清单,收益/成本待评估后决定是否实施。
@@ -178,7 +199,13 @@
   目录需容器可遍历、限值事件依赖内核上报、CPU rate 为节流不产生事件)。
 - 2026-11-30 **第二节首项完成**:sandbox-exec 替代方案评估落地为独立文档,
   结论为维持 Seatbelt;由评估派生「消失预案」一项(L1 后备),其余两项
-  (读路径收敛、看门狗收紧)按原顺序保留。
+  (读路径收敛、看门狗收紧)按原顺序保留。同日**消失预案已落地**(机制基线
+  + 进程内 `sandbox_init` 后备 + 应用后自检),第二节余下两项仍待排期。
+- 2026-11-30 顺带发现:`prepare` 构造的 diagnostics 目前无处可去
+  (`PreparedSandbox` 无 diagnostics 字段,runtime 只收集
+  EffectivePolicy/workspace 的诊断),因此「经后备路径生效」目前通过探针
+  诊断(`doctor`)、`tracing::warn!` 与计划形态体现;若要进结果文档需让
+  `PreparedSandbox` 携带诊断,属独立改动。
 - 代码中无 TODO/FIXME/XXX 注释残留(已全量 grep 确认),所有待办均
   汇聚在文档层。
 - 能力报告原则:以上能力项完成并验证前,Provider 如实上报

@@ -380,6 +380,7 @@ name = "nsk-provider-macos"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "libc",
  "nsk-core",
  "nsk-policy",
  "nsk-provider",
@@ -461,6 +462,7 @@ dependencies = [
  "nsk-core",
  "nsk-resource",
  "serde",
+ "serde_json",
  "tempfile",
  "tokio",
  "tokio-util",

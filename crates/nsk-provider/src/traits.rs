@@ -34,6 +34,11 @@ pub struct ExecutionPlan {
     pub process_group: bool,
     /// rlimits applied pre-exec.
     pub rlimits: Vec<nsk_resource::limits::RlimitSpec>,
+    /// macOS: SBPL profile applied in the supervisor's pre-exec hook instead
+    /// of launching `sandbox-exec` (L1 fallback when that CLI is unavailable).
+    /// `None` on every other path/platform.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inline_sandbox: Option<nsk_supervisor::inline_sandbox::InlineSandbox>,
 }
 
 impl ExecutionPlan {
@@ -49,8 +54,12 @@ impl ExecutionPlan {
         for (k, v) in &self.env {
             spec = spec.env(k, v);
         }
-        spec.stdin(self.stdin.clone()).rlimits(self.rlimits.clone())
+        let spec = spec.stdin(self.stdin.clone()).rlimits(self.rlimits.clone());
         // process_group stays at its default (true) for tree kills.
+        match self.inline_sandbox {
+            Some(inline) => spec.inline_sandbox(inline),
+            None => spec,
+        }
     }
 }
 
@@ -204,6 +213,7 @@ mod tests {
             stdin: nsk_core::spec::StdinSpec::Closed,
             process_group: true,
             rlimits: vec![nsk_resource::limits::RlimitSpec::OpenFiles(64)],
+            inline_sandbox: None,
         };
         let spec = plan.into_process_spec();
         assert_eq!(spec.argv.len(), 3);

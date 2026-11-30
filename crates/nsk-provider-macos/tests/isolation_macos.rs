@@ -17,7 +17,7 @@ use nsk_core::policy::{IsolationPolicy, SandboxPolicy};
 use nsk_core::result::SandboxStatus;
 use nsk_core::spec::{CommandSpec, SandboxSpec, WorkspaceSpec};
 use nsk_provider::traits::SandboxProvider;
-use nsk_provider_macos::MacOSProvider;
+use nsk_provider_macos::{MacOSProvider, MacOSProviderConfig};
 use nsk_runtime::{SandboxRuntime, SandboxRuntimeBuilder};
 
 fn block_on<F: std::future::Future>(fut: F) -> F::Output {
@@ -346,6 +346,67 @@ async fn output_limits_are_enforced() {
     s.policy.output.terminate_on_limit = true;
     let result = rt.execute(s).await.unwrap();
     assert_eq!(result.status, SandboxStatus::OutputLimitExceeded);
+}
+
+/// L1 fallback end-to-end: with `sandbox-exec` bypassed, the same policy must
+/// still be enforced through the in-process `sandbox_init` hook — including
+/// the per-spawn self-check (a writable canary would have aborted the child).
+#[tokio::test]
+async fn inline_fallback_enforces_the_same_boundary() {
+    if !cfg!(target_os = "macos") {
+        eprintln!("skipping: not a macOS host");
+        return;
+    }
+    let provider = MacOSProvider::with_config(MacOSProviderConfig {
+        prefer_inline_fallback: true,
+        ..MacOSProviderConfig::default()
+    });
+    let report = provider.probe_report().await.unwrap();
+    if !report.inline_available() {
+        eprintln!(
+            "skipping: in-process fallback not verified here ({:?})",
+            report.inline_detail
+        );
+        return;
+    }
+    let rt: Arc<dyn SandboxRuntime> = Arc::new(
+        SandboxRuntimeBuilder::new()
+            .with_provider(Arc::new(provider))
+            .build()
+            .await
+            .unwrap(),
+    );
+
+    let outside = std::env::temp_dir().join(format!("nsk-inline-escape-{}", std::process::id()));
+    let outside_str = outside.display().to_string();
+    let script = format!(
+        "echo inside > inside.txt && cat inside.txt; \
+         touch {outside_str}; \
+         echo rc=$?; test -f {outside_str} && echo ESCAPED || echo REFUSED"
+    );
+    let result = rt
+        .execute(spec(CommandSpec::new("/bin/sh").arg("-c").arg(script)))
+        .await
+        .unwrap();
+    let out = result.output.stdout.text();
+    assert!(
+        out.contains("inside"),
+        "workspace write must succeed through the inline path: {out}"
+    );
+    assert!(
+        out.contains("REFUSED") && !out.contains("ESCAPED"),
+        "write outside the workspace must be denied by the inline profile: {out}"
+    );
+    assert!(
+        result
+            .output
+            .stderr
+            .text()
+            .contains("Operation not permitted"),
+        "expected EPERM stderr, got: {}",
+        result.output.stderr.text()
+    );
+    let _ = std::fs::remove_file(&outside);
 }
 
 #[tokio::test]

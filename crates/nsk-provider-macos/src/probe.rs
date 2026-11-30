@@ -2,8 +2,16 @@
 //!
 //! The probe verifies what this host can *actually* do instead of assuming:
 //!
-//! * `sandbox-exec` presence + a functional test (a binary runs under a
-//!   generated profile and a write outside the allow-list is refused),
+//! * the **mechanism baseline**: is `sandbox-exec` still there, is it still
+//!   platform-signed, which OS is this — so "Apple replaced or degraded the
+//!   mechanism" becomes an observable event rather than a user bug report
+//!   (`docs/macos-sandbox-alternative-evaluation.md` §6, L1-1),
+//! * the **CLI path** (L0): a binary runs under a generated profile and a
+//!   write outside the allow-list is refused,
+//! * the **in-process fallback** (L1-2): the same profile applied with
+//!   `sandbox_init` in the supervisor's pre-exec hook, verified the same way.
+//!   This path is only *used* when the CLI is unavailable, but it is verified
+//!   on every probe so the fallback is known-good **before** it is needed,
 //! * rlimits usable via the supervisor (`NOFILE` / `FSIZE` / `CPU`),
 //! * the `RLIMIT_AS` quirk: macOS rejects and ignores it (measured
 //!   `EINVAL`), so memory enforcement must use the watchdog,
@@ -11,7 +19,10 @@
 //!
 //! and reports honest status codes for everything else (§9.3).
 
+#[cfg(unix)]
+use std::ffi::CStr;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::time::Duration;
 
 use nsk_core::capability::{
@@ -19,15 +30,105 @@ use nsk_core::capability::{
     SecurityCapabilities, ToolInfo,
 };
 use nsk_core::diagnostic::{Diagnostic, codes};
+use nsk_supervisor::inline_sandbox::InlineSandbox;
+use nsk_supervisor::monitor::{SupervisorConfig, spawn as spawn_supervised};
+use nsk_supervisor::process::ProcessSpec;
+use nsk_supervisor::timer::Deadline;
 
 /// How long a single probe command may run before counting as failed.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Result of locating and functionally verifying `sandbox-exec`.
+/// A deny-everything-write profile used by the probe (no `allow default`).
+const PROBE_DENY_PROFILE: &str = "(version 1)(allow file-read*)(allow process-exec*)(allow process-fork)(allow sysctl-read)(deny network*)";
+
+/// Result of locating and functionally verifying `sandbox-exec` (the L0 path).
 #[derive(Debug, Clone)]
 pub struct LauncherProbe {
     pub path: PathBuf,
     pub status: CapabilityStatus,
+}
+
+/// Facts about the mechanism itself, recorded on every probe.
+///
+/// The evaluation (§6 L1) turns "the mechanism is still there" from an
+/// assumption into a gate: these values are reported in the probe diagnostics
+/// so a replaced, re-signed or removed `sandbox-exec` shows up in `doctor`
+/// output instead of surfacing later as a mysterious `EPERM`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MechanismBaseline {
+    /// Resolved `sandbox-exec` path (PATH, then `/usr/bin`).
+    pub sandbox_exec: Option<PathBuf>,
+    /// Whether that binary carries Apple's platform signature (`codesign`).
+    /// `None` = undetermined (codesign unavailable, or a signature shape this
+    /// probe does not classify).
+    pub platform_signed: Option<bool>,
+    /// `sysname release (machine)`, e.g. `Darwin 25.6.0 (arm64)`.
+    pub os: Option<String>,
+}
+
+impl MechanismBaseline {
+    /// One-line rendering for diagnostics.
+    pub fn summary(&self) -> String {
+        let cli = match &self.sandbox_exec {
+            Some(p) => format!("sandbox-exec={}", p.display()),
+            None => "sandbox-exec=absent".to_string(),
+        };
+        let signature = match self.platform_signed {
+            Some(true) => "platform-signed",
+            Some(false) => "NOT platform-signed",
+            None => "signature undetermined",
+        };
+        format!(
+            "{cli} ({signature}); {}",
+            self.os.as_deref().unwrap_or("os unknown")
+        )
+    }
+}
+
+/// Which mechanism would establish the boundary on this host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SeatbeltPath {
+    /// L0: `/usr/bin/sandbox-exec -p <profile>` — documented, preferred.
+    Cli,
+    /// L1: inline profile via `sandbox_init` in the pre-exec hook — used only
+    /// when the CLI path is unavailable.
+    Inline,
+}
+
+/// Full probe result: the capability table plus the mechanism facts behind it.
+#[derive(Debug, Clone)]
+pub struct MacOSProbeReport {
+    pub capabilities: PlatformCapabilities,
+    pub baseline: MechanismBaseline,
+    /// Verdict for the CLI path.
+    pub launcher: LauncherProbe,
+    /// Verdict for the in-process `sandbox_init` fallback.
+    pub inline: CapabilityStatus,
+    /// Why the inline verdict is not `Available` (probe error text).
+    pub inline_detail: Option<String>,
+}
+
+impl MacOSProbeReport {
+    /// Is the documented CLI path verified on this host?
+    pub fn cli_available(&self) -> bool {
+        self.launcher.status.is_available()
+    }
+
+    /// Is the undocumented in-process fallback verified on this host?
+    pub fn inline_available(&self) -> bool {
+        self.inline.is_available()
+    }
+
+    /// Path the provider will actually use (CLI wins when both work).
+    pub fn path(&self) -> Option<SeatbeltPath> {
+        if self.cli_available() {
+            Some(SeatbeltPath::Cli)
+        } else if self.inline_available() {
+            Some(SeatbeltPath::Inline)
+        } else {
+            None
+        }
+    }
 }
 
 /// Locate `sandbox-exec` on the default PATH (plus `/usr/bin`, which is
@@ -52,6 +153,81 @@ pub fn find_in_path(name: &str) -> Option<PathBuf> {
     None
 }
 
+/// `sysname release (machine)` from `uname(2)`.
+#[cfg(not(unix))]
+fn os_identity() -> Option<String> {
+    // The macOS provider also builds on Windows hosts (workspace build); there
+    // is no `uname` and nothing to report.
+    None
+}
+
+/// `sysname release (machine)` from `uname(2)`.
+#[cfg(unix)]
+fn os_identity() -> Option<String> {
+    // SAFETY: `uname` writes into a zeroed `utsname` this scope owns.
+    let mut uts: libc::utsname = unsafe { std::mem::zeroed() };
+    // SAFETY: same — the pointer is valid for the call.
+    if unsafe { libc::uname(&mut uts) } != 0 {
+        return None;
+    }
+    // SAFETY: `uname` NUL-terminates each fixed-size field.
+    let field = |buf: &[libc::c_char]| {
+        unsafe { CStr::from_ptr(buf.as_ptr()) }
+            .to_string_lossy()
+            .into_owned()
+    };
+    Some(format!(
+        "{} {} ({})",
+        field(&uts.sysname),
+        field(&uts.release),
+        field(&uts.machine)
+    ))
+}
+
+/// Ask `codesign` whether `path` carries Apple's platform signature.
+///
+/// `Some(true)` — `Platform identifier=` present (Apple-signed, ships with the
+/// OS); `Some(false)` — unsigned or ad-hoc (a third-party shim); `None` —
+/// undetermined.
+async fn platform_signature(path: &Path) -> Option<bool> {
+    let mut cmd = tokio::process::Command::new("/usr/bin/codesign");
+    cmd.args(["-d", "--verbose=2"]);
+    cmd.arg(path);
+    cmd.stdin(Stdio::null());
+    cmd.stdout(Stdio::null());
+    cmd.stderr(Stdio::piped());
+    let child = cmd.spawn().ok()?;
+    let out = match tokio::time::timeout(PROBE_TIMEOUT, child.wait_with_output()).await {
+        Ok(Ok(out)) => out,
+        _ => return None,
+    };
+    let text = String::from_utf8_lossy(&out.stderr);
+    if text.contains("Platform identifier=") {
+        Some(true)
+    } else if text.contains("code object is not signed at all")
+        || text.contains("Signature=adhoc")
+        || text.contains("invalid signature")
+    {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// Record the mechanism facts the boundary depends on.
+pub async fn probe_baseline() -> MechanismBaseline {
+    let sandbox_exec = find_sandbox_exec();
+    let platform_signed = match &sandbox_exec {
+        Some(p) => platform_signature(p).await,
+        None => None,
+    };
+    MechanismBaseline {
+        sandbox_exec,
+        platform_signed,
+        os: os_identity(),
+    }
+}
+
 /// Run a command under a generated profile with a timeout.
 ///
 /// `Ok(exit_ok)` — the command completed (exit_ok = code 0).
@@ -62,9 +238,9 @@ async fn run_probe_command(argv: &[&str], cwd: &Path) -> Result<bool, String> {
     cmd.current_dir(cwd);
     cmd.env_clear();
     cmd.env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin");
-    cmd.stdin(std::process::Stdio::null());
-    cmd.stdout(std::process::Stdio::piped());
-    cmd.stderr(std::process::Stdio::piped());
+    cmd.stdin(Stdio::null());
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::piped());
 
     let mut child = cmd.spawn().map_err(|e| format!("spawn {}: {e}", argv[0]))?;
     match tokio::time::timeout(PROBE_TIMEOUT, child.wait()).await {
@@ -115,11 +291,85 @@ async fn verify_launcher(path: &Path, scratch: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Full capability probe (platform-accurate, functionally verified).
-pub async fn probe_capabilities() -> PlatformCapabilities {
+/// Run one command through the inline (`sandbox_init`) path.
+///
+/// Goes through the supervisor — the same code the provider uses at runtime —
+/// so the probe verifies the production path, including the post-apply
+/// self-check.
+async fn run_inline_command(
+    profile: &str,
+    argv: &[&str],
+    cwd: &Path,
+    canary: &Path,
+) -> Result<bool, String> {
+    let spec = ProcessSpec::new(argv[0])
+        .args(argv[1..].iter().copied())
+        .cwd(cwd)
+        .inline_sandbox(InlineSandbox::new(profile, canary.to_path_buf()));
+    let config = SupervisorConfig {
+        deadline: Some(Deadline::after(PROBE_TIMEOUT)),
+        ..Default::default()
+    };
+    let child = spawn_supervised(spec, config).map_err(|e| format!("spawn {}: {e}", argv[0]))?;
+    let outcome = child.wait().await;
+    Ok(outcome.exit.exit_code == Some(0))
+}
+
+/// Verify the in-process fallback: the same deny-by-default profile applied by
+/// `sandbox_init` before `exec` must run a binary, refuse an out-of-scope
+/// write, and pass its own post-apply self-check.
+async fn verify_inline(scratch: &Path) -> Result<(), String> {
+    let pid = std::process::id();
+    let canary = scratch.join(format!("nsk-inline-selfcheck-{pid}"));
+
+    // 1) A binary runs with the profile applied; the hook's canary proves the
+    //    profile actually took effect (it would have aborted otherwise).
+    let ran = run_inline_command(PROBE_DENY_PROFILE, &["/usr/bin/true"], scratch, &canary).await?;
+    if !ran {
+        return Err("`true` failed under the inline profile".into());
+    }
+
+    // 2) The write denial is real on this path too (positive/negative pair).
+    let target = scratch.join("nsk-inline-must-not-exist");
+    let refused = run_inline_command(
+        PROBE_DENY_PROFILE,
+        &["/usr/bin/touch", target.to_string_lossy().as_ref()],
+        scratch,
+        &canary,
+    )
+    .await?;
+    if refused {
+        return Err(
+            "write outside the allow-list was NOT refused — inline mechanism broken".into(),
+        );
+    }
+    Ok(())
+}
+
+/// Full probe: baseline + both application paths + the capability table.
+pub async fn probe() -> MacOSProbeReport {
     let mut diagnostics = Vec::new();
     let scratch = std::env::temp_dir();
 
+    // 1) Mechanism baseline (§6 L1-1): recorded on every probe so "the CLI was
+    //    replaced/degraded" is visible in `doctor`, not just at failure time.
+    let baseline = probe_baseline().await;
+    match baseline.platform_signed {
+        Some(false) => diagnostics.push(Diagnostic::warning(
+            codes::CAPABILITY_DEGRADED,
+            format!(
+                "Seatbelt mechanism baseline: {} — sandbox-exec is no longer platform-signed; \
+                 treat the boundary as broken until the functional checks pass",
+                baseline.summary()
+            ),
+        )),
+        _ => diagnostics.push(Diagnostic::info(
+            codes::CAPABILITY_VERIFIED,
+            format!("Seatbelt mechanism baseline: {}", baseline.summary()),
+        )),
+    }
+
+    // 2) CLI path (L0).
     let launcher = match find_sandbox_exec() {
         Some(path) => match verify_launcher(&path, &scratch).await {
             Ok(()) => {
@@ -149,7 +399,8 @@ pub async fn probe_capabilities() -> PlatformCapabilities {
         None => {
             diagnostics.push(Diagnostic::warning(
                 codes::CAPABILITY_UNAVAILABLE,
-                "sandbox-exec not found; filesystem/network isolation unavailable on this host",
+                "sandbox-exec not found; the in-process fallback decides whether isolation is \
+                 still available on this host",
             ));
             LauncherProbe {
                 path: PathBuf::new(),
@@ -158,15 +409,56 @@ pub async fn probe_capabilities() -> PlatformCapabilities {
         }
     };
 
-    let seatbelt_ok = launcher.status.is_available();
+    // 3) In-process fallback (L1-2). Verified on every probe — the fallback
+    //    must be known-good *before* the CLI disappears.
+    let (inline, inline_detail) = match verify_inline(&scratch).await {
+        Ok(()) => {
+            diagnostics.push(Diagnostic::info(
+                codes::CAPABILITY_VERIFIED,
+                "in-process Seatbelt fallback (sandbox_init, inline SBPL) verified functional — \
+                 used only when sandbox-exec is unavailable; undocumented API, not an official \
+                 support claim",
+            ));
+            (CapabilityStatus::Available, None)
+        }
+        Err(e) => {
+            diagnostics.push(Diagnostic::info(
+                codes::CAPABILITY_UNAVAILABLE,
+                format!("in-process Seatbelt fallback not verified on this host: {e}"),
+            ));
+            (CapabilityStatus::Failed, Some(e))
+        }
+    };
+
+    let cli_ok = launcher.status.is_available();
+    let inline_ok = inline.is_available();
+    let seatbelt_ok = cli_ok || inline_ok;
+    // Isolation is claimed only by a path that functionally verified (§2.4);
+    // when both fail the CLI verdict is reported as-is (Unsupported = missing,
+    // Failed = present but broken).
+    let seatbelt_status = if seatbelt_ok {
+        CapabilityStatus::Available
+    } else {
+        launcher.status
+    };
+
     if seatbelt_ok {
         diagnostics.push(Diagnostic::info(
             codes::CAPABILITY_UNVERIFIED,
-            "Seatbelt (sandbox-exec) is deprecated by Apple; treat as PoC-grade boundary (docs/macos-provider.md)",
+            "Seatbelt (sandbox-exec) is deprecated by Apple; treat as PoC-grade boundary \
+             (docs/macos-provider.md)",
+        ));
+    }
+    if !cli_ok && inline_ok {
+        diagnostics.push(Diagnostic::warning(
+            codes::ISOLATION_DEGRADED,
+            "isolation will be established through the undocumented in-process fallback \
+             (sandbox_init with an inline profile) because sandbox-exec is unavailable; \
+             capability semantics are unchanged",
         ));
     }
 
-    PlatformCapabilities {
+    let capabilities = PlatformCapabilities {
         platform: Platform::MacOS,
         isolation: IsolationCapabilities {
             // Namespace-style mechanisms do not exist on macOS.
@@ -176,16 +468,8 @@ pub async fn probe_capabilities() -> PlatformCapabilities {
             network_namespace: CapabilityStatus::Unsupported,
             ipc_namespace: CapabilityStatus::Unsupported,
             uts_namespace: CapabilityStatus::Unsupported,
-            filesystem_isolation: if seatbelt_ok {
-                CapabilityStatus::Available
-            } else {
-                launcher.status
-            },
-            network_isolation: if seatbelt_ok {
-                CapabilityStatus::Available
-            } else {
-                launcher.status
-            },
+            filesystem_isolation: seatbelt_status,
+            network_isolation: seatbelt_status,
             launcher: ToolInfo {
                 name: "sandbox-exec".into(),
                 path: (!launcher.path.as_os_str().is_empty())
@@ -222,7 +506,21 @@ pub async fn probe_capabilities() -> PlatformCapabilities {
             privilege_dropping: CapabilityStatus::Unsupported,
         },
         diagnostics,
+    };
+
+    MacOSProbeReport {
+        capabilities,
+        baseline,
+        launcher,
+        inline,
+        inline_detail,
     }
+}
+
+/// Capability-table-only view (used by callers that do not need the
+/// mechanism facts, e.g. the policy resolver's tests).
+pub async fn probe_capabilities() -> PlatformCapabilities {
+    probe().await.capabilities
 }
 
 #[cfg(test)]
@@ -237,6 +535,35 @@ mod tests {
         }
         let path = find_sandbox_exec().expect("sandbox-exec ships with macOS");
         assert!(path.is_file());
+    }
+
+    #[test]
+    fn os_identity_reports_a_platform() {
+        let os = os_identity().expect("uname must succeed");
+        assert!(os.contains(' '), "unexpected uname rendering: {os}");
+        assert!(os.contains('('), "missing architecture: {os}");
+    }
+
+    #[tokio::test]
+    async fn baseline_records_signed_platform_binary() {
+        if !cfg!(target_os = "macos") {
+            return;
+        }
+        let baseline = probe_baseline().await;
+        assert!(
+            baseline.sandbox_exec.is_some(),
+            "sandbox-exec must be found"
+        );
+        assert!(baseline.os.is_some());
+        // The evaluation measured a platform-signed binary; a shim or an
+        // unsigned replacement must be *reported*, never assumed away.
+        assert_eq!(
+            baseline.platform_signed,
+            Some(true),
+            "sandbox-exec must still carry Apple's platform signature: {}",
+            baseline.summary()
+        );
+        assert!(baseline.summary().contains("sandbox-exec="));
     }
 
     #[tokio::test]
@@ -272,6 +599,45 @@ mod tests {
                 .iter()
                 .any(|d| d.code == codes::CAPABILITY_VERIFIED)
         );
+        // The baseline must be part of the report, not just the diagnostics.
+        assert!(
+            caps.diagnostics
+                .iter()
+                .any(|d| d.message.contains("mechanism baseline"))
+        );
+    }
+
+    #[tokio::test]
+    async fn probe_reports_both_paths() {
+        if !cfg!(target_os = "macos") {
+            return;
+        }
+        let report = probe().await;
+        // Both paths are probed on every run so the fallback is known-good
+        // before the CLI disappears. On a regular host the CLI wins; inside a
+        // nested sandbox (docs/testing.md) *neither* path can apply a profile,
+        // and the only correct outcome is claiming nothing.
+        if report.cli_available() {
+            assert_eq!(report.path(), Some(SeatbeltPath::Cli));
+            assert_eq!(
+                report.capabilities.isolation.filesystem_isolation,
+                CapabilityStatus::Available
+            );
+        } else if report.inline_available() {
+            assert_eq!(report.path(), Some(SeatbeltPath::Inline));
+            assert_eq!(
+                report.capabilities.isolation.filesystem_isolation,
+                CapabilityStatus::Available
+            );
+        } else {
+            assert!(
+                !report
+                    .capabilities
+                    .isolation
+                    .filesystem_isolation
+                    .is_available()
+            );
+        }
     }
 
     #[tokio::test]

@@ -19,6 +19,11 @@ async-trait = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 
+# `uname(2)` for the mechanism baseline; Unix-only so Windows workspace builds
+# are unaffected.
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
 [dev-dependencies]
 tempfile = { workspace = true }
 nsk-runtime = { workspace = true }

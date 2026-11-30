@@ -209,13 +209,17 @@ Linux Provider，而不是在 macOS 上模拟它。
 **L0（保持，默认）**：`sandbox-exec` + 探针功能验证。能力报告与边界说明
 不变（`docs/macos-provider.md`）。弃用状态在探针诊断中已明示。
 
-**L1（补强，低成本，建议实施）**：机制守门 + 进程内后备。
+**L1（补强，低成本，建议实施）— 2026-11-30 已落地**（实现与约束见
+[macos-provider.md](macos-provider.md)「机制守门与 L1 内联后备」）：
 
 1. 探针记录**机制基线**（`sandbox-exec` 存在性/可执行/平台签名、
    OS 版本），写进诊断——"机制被替换或降级"是可观测事件，而不是等到
-   用户报错。
+   用户报错。**已实现**（`codesign` 判 `Platform identifier=`）。
 2. 增加**后备落地路径**：pre-exec 钩子内直调 `sandbox_init`（内联
    profile），成功与否以功能自检判定；仅当 CLI 路径不可用时启用。
+   **已实现**：钩子应用后以「越权金丝雀必须写不进去」自检，失败即中止
+   子进程；失败原因经专用管道回传（std 只回传 errno）；探针每次也用真实
+   spawn 验证该路径，故后备在需要前即「已知可用」。
 3. 两条路径都失败 → 维持现状的 fail-closed（隔离请求被拒）。
 
 **L2（预案，需产品决策）**：ES 特权守护进程。触发条件：需要"按次
@@ -257,10 +261,11 @@ Linux Provider，而不是在 macOS 上模拟它。
   man page、系统 profile 清单（511 个 `.sb`）与二进制签名（`codesign`/
   `kern.argmax` 均本机实测）、公开的第三方分析（ES 网络事件部分）。
 - **未做**：ES 客户端实机验证（需要 entitlement 与 root，本项目环境不
-  具备）；libsandbox 后备的实机验证（本会话自身运行在沙箱内，
-  `sandbox_apply` 返回 `EPERM`，属环境约束而非机制结论，见
-  `docs/testing.md`）。这两项应在常规开发机/CI 或取得 entitlement 后
-  补做，在此之前相关结论按"文档 + 公开分析"标注，不作为能力承诺。
+  具备）。libsandbox 后备已按 §6 L1 落地（2026-11-30），其**成功分支**的
+  实机验证仍待常规开发机 / macOS CI：评估当次与本机复核环境自身即运行在
+  沙箱内，`sandbox_apply` 返回 `EPERM`（属环境约束而非机制结论，见
+  `docs/testing.md`），只能验证 fail-closed 一侧（`sandbox_init failed:
+  Operation not permitted` → 拒绝 spawn）。
 - 本评估不改变任何能力报告口径：**未接入探针并功能验证的机制，一律
   不上报 `Available`**（§2.4 / §2.6）。
 

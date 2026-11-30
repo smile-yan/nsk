@@ -216,6 +216,7 @@ impl SandboxProvider for MockProvider {
             stdin: spec.command.stdin.clone(),
             process_group: true,
             rlimits: mock_rlimits(&spec.policy),
+            inline_sandbox: None,
         };
 
         Ok(PreparedSandbox {

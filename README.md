@@ -84,7 +84,7 @@ Windows Provider：[docs/windows-provider.md](docs/windows-provider.md)。
 | 平台 | 文件系统隔离 | 网络隔离 | 内存限制 | 进程数限制 | CPU 限制 | 机制 |
 | --- | --- | --- | --- | --- | --- | --- |
 | Linux | ✅（mount ns） | ✅（net ns） | ✅ cgroup v2 | ✅ cgroup pids | ✅ cgroup cpu.max | bubblewrap + cgroups |
-| macOS | ✅ 写隔离（Seatbelt） | ✅（Seatbelt） | ⚠️ 看门狗 | ⚠️ 看门狗 | ⚠️ 配额降级告警（cpu_time 经 rlimit） | sandbox-exec + supervisor 看门狗 |
+| macOS | ✅ 写隔离（Seatbelt） | ✅（Seatbelt） | ⚠️ 看门狗 | ⚠️ 看门狗 | ⚠️ 配额降级告警（cpu_time 经 rlimit） | sandbox-exec（缺失时退到进程内 sandbox_init）+ supervisor 看门狗 |
 | Windows | ✅（AppContainer ACL） | ✅（AppContainer 零 capability） | ✅ Job Object | ✅ Job Object | ✅ Job Object CPU rate 硬顶 | CREATE_SUSPENDED → 作业分配 + 受限令牌 + AppContainer 容器 |
 
 ⚠️ = 反应式执行（有超调窗口，诊断明示）；macOS CPU 配额无强制机制，降级为
@@ -93,6 +93,10 @@ Windows Provider：[docs/windows-provider.md](docs/windows-provider.md)。
 仍是该平台唯一可行的进程级边界：替代方案（App Sandbox / Endpoint Security /
 虚拟化）已完成评估，结论与迁移判据见
 [docs/macos-sandbox-alternative-evaluation.md](docs/macos-sandbox-alternative-evaluation.md)。
+机制本身有守门：探针每次记录基线（sandbox-exec 存在性/平台签名/OS 版本）并
+**同时**验证一条进程内后备路径（pre-exec 直调 `sandbox_init` + 内联 SBPL，
+应用后以「越权写必须被拒」自检，失败即中止子进程），仅当 CLI 不可用时启用
+（诊断明示「未经文档化的后备路径」）。
 
 ## 安全特性
 
@@ -105,7 +109,7 @@ Windows Provider：[docs/windows-provider.md](docs/windows-provider.md)。
 
 ## 测试
 
-318 项测试（macOS 主机实测；Windows 主机另含 8 项仅 Windows 编译的单测与 5 项 AppContainer 套件）：单元、集成、安全（攻击矩阵）、压力（`--ignored`）、恢复，
+329 项测试（macOS 主机实测；Windows 主机另含 8 项仅 Windows 编译的单测与 5 项 AppContainer 套件）：单元、集成、安全（攻击矩阵）、压力（`--ignored`）、恢复，
 外加平台验收（Linux §20.2 隔离矩阵、macOS Seatbelt 验收、Windows Job
 Object + AppContainer 隔离验收）。所有涉及进程的测试共享单一 runtime 以避免
 SIGCHLD 竞争。详见 [docs/testing.md](docs/testing.md)。

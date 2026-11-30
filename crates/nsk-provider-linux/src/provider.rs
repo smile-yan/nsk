@@ -239,6 +239,7 @@ impl LinuxProvider {
             stdin: spec.command.stdin.clone(),
             process_group: true,
             rlimits,
+            inline_sandbox: None,
         })
     }
 
