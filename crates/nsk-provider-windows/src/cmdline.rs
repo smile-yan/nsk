@@ -76,8 +76,12 @@ pub fn quote_command_line(args: &[Vec<u16>]) -> Result<Vec<u16>, String> {
 }
 
 /// Build the `lpEnvironment` block: sorted `KEY=VALUE\0` entries plus the
-/// terminating `\0` (an empty environment is just `\0\0`… one terminator
-/// after zero entries).
+/// terminating `\0` (an empty environment is therefore the single
+/// terminator `[0]`).
+///
+/// Note: `CreateProcess*` rejects a *custom* block that lacks `SystemRoot`
+/// with `ERROR_ENVVAR_NOT_FOUND` (203) — callers spawning real children
+/// must include it (see `crate::spawn::minimal_child_env`).
 ///
 /// Entries with an empty key or a `=` in the key are skipped (they cannot
 /// be represented); interior NULs in keys or values are an error (they

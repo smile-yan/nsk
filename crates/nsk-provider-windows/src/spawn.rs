@@ -369,11 +369,33 @@ fn spawn_inner(
     }
 }
 
+/// Minimal environment for probe/test children spawned through this
+/// module. `CreateProcess*` rejects a custom environment block without
+/// `SystemRoot` (`ERROR_ENVVAR_NOT_FOUND`, 203), so even the most trivial
+/// verification child needs these — values come from the host environment
+/// (never the whole host env, §5.4) with documented fallbacks.
+pub fn minimal_child_env() -> Vec<(String, String)> {
+    let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
+    vec![
+        ("SystemRoot".into(), system_root.clone()),
+        ("windir".into(), system_root.clone()),
+        (
+            "PATH".into(),
+            format!("{system_root}\\System32;{system_root}"),
+        ),
+        (
+            "COMSPEC".into(),
+            format!("{system_root}\\system32\\cmd.exe"),
+        ),
+    ]
+}
+
 /// Functional verification for the probe (§2.6): spawn a trivial child
 /// *with the restricted token* through the real pipe path and require exit
 /// code 0. Runs the wait on the current async runtime.
 pub async fn verify_restricted_spawn(token: &RestrictedToken) -> Result<(), SandboxError> {
-    let spec = ProcessSpec::new("cmd.exe").arg("/C").arg("exit 0");
+    let mut spec = ProcessSpec::new("cmd.exe").arg("/C").arg("exit 0");
+    spec.env = minimal_child_env();
     let child = spawn_with_token(&spec, token)?;
     let waited = tokio::time::timeout(std::time::Duration::from_secs(15), child.exit).await;
     match waited {

@@ -499,6 +499,9 @@ async fn verify_inner(profile: &AppContainerProfile) -> Result<(), SandboxError>
     let mut spec = ProcessSpec::new("cmd.exe")
         .arg("/C")
         .arg(format!("echo nsk> \"{}\"", target.display()));
+    // CreateProcess rejects a custom environment block without SystemRoot
+    // (ERROR_ENVVAR_NOT_FOUND, 203) — even for a trivial probe child.
+    spec.env = crate::spawn::minimal_child_env();
     spec.creation_flags = crate::CREATE_SUSPENDED;
     let child = match crate::spawn::spawn_in_appcontainer(&spec, profile) {
         Ok(child) => child,

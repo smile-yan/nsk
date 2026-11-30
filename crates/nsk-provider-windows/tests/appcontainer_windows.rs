@@ -64,6 +64,9 @@ impl Drop for ProfileCleanup {
 
 fn container_spec(script: &str) -> ProcessSpec {
     let mut spec = ProcessSpec::new("cmd.exe").arg("/C").arg(script);
+    // CreateProcess rejects a custom environment block without SystemRoot
+    // (ERROR_ENVVAR_NOT_FOUND, 203).
+    spec.env = nsk_provider_windows::spawn::minimal_child_env();
     // Suspended so the parent can inspect the token before the first
     // instruction runs (no-escape-window contract, §11.3).
     spec.creation_flags = nsk_provider_windows::CREATE_SUSPENDED;
