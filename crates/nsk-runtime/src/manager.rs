@@ -21,7 +21,9 @@ use nsk_workspace::manager::WorkspaceManager;
 use crate::cleanup::CleanupManager;
 use crate::lifecycle;
 use crate::registry::{SandboxEntry, SandboxInfo, SandboxRegistry};
+use crate::run_registry::RunRegistry;
 use crate::runtime::SandboxRuntime;
+use crate::tracker::RunTracker;
 
 /// The Execution Manager.
 pub struct SandboxManager {
@@ -30,6 +32,8 @@ pub struct SandboxManager {
     pub(crate) workspace_manager: WorkspaceManager,
     pub(crate) registry: SandboxRegistry,
     pub(crate) cleanup: CleanupManager,
+    /// Cross-process registry (None = single-process kernel, phase-1 mode).
+    pub(crate) run_registry: Option<Arc<RunRegistry>>,
 }
 
 impl std::fmt::Debug for SandboxManager {
@@ -40,6 +44,10 @@ impl std::fmt::Debug for SandboxManager {
             .field("workspace_manager", &self.workspace_manager)
             .field("registry", &self.registry)
             .field("cleanup", &self.cleanup)
+            .field(
+                "run_registry",
+                &self.run_registry.as_ref().map(|r| r.dir().to_path_buf()),
+            )
             .finish()
     }
 }
@@ -60,9 +68,46 @@ impl SandboxManager {
     }
 
     /// Start a prepared sandbox.
+    ///
+    /// When a run registry is configured, the sandbox becomes visible (and
+    /// cancellable) to other processes the moment it leaves `Ready`, and its
+    /// terminal record is published before this manager forgets it.
     pub async fn start(&self, id: SandboxId) -> Result<(), SandboxError> {
         let entry = self.registry.get(&id).ok_or(SandboxError::NotFound(id))?;
-        lifecycle::start(&entry, &self.provider).await
+        if let Some(registry) = &self.run_registry {
+            if entry.state() == nsk_core::state::SandboxState::Ready {
+                let tracker = RunTracker::begin(&entry, registry.clone(), self.provider.name());
+                *entry.tracker.lock().unwrap_or_else(|p| p.into_inner()) = Some(tracker);
+            }
+        }
+        match lifecycle::start(&entry, &self.provider).await {
+            Ok(()) => {
+                // Publish the running state immediately: a reader that acts
+                // right after `start` must not see the pre-spawn record.
+                if let Some(tracker) = entry
+                    .tracker
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone()
+                {
+                    tracker.heartbeat(&entry);
+                }
+                Ok(())
+            }
+            Err(e) => {
+                // Publish the failure (the control loop sees `Failed` and
+                // stops), so a `nsk ps` reader never sees a phantom run.
+                if let Some(tracker) = entry
+                    .tracker
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone()
+                {
+                    tracker.finalize(&entry, None);
+                }
+                Err(e)
+            }
+        }
     }
 
     /// Wait for the final result.
@@ -130,6 +175,17 @@ impl SandboxManager {
             }
         }
         let result = self.wait(id).await?;
+        // Flush the terminal record before the sandbox leaves the registry.
+        if let Some(entry) = self.registry.get(&id) {
+            if let Some(tracker) = entry
+                .tracker
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone()
+            {
+                tracker.finalize(&entry, None);
+            }
+        }
         self.registry.remove(&id);
         Ok(result)
     }

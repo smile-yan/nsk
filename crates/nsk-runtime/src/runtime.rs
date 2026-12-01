@@ -15,6 +15,7 @@ use nsk_workspace::manager::{WorkspaceManager, WorkspaceManagerConfig};
 use crate::cleanup::CleanupManager;
 use crate::manager::SandboxManager;
 use crate::registry::{SandboxInfo, SandboxRegistry};
+use crate::run_registry::RunRegistry;
 
 /// The public kernel API (§14.1).
 #[async_trait]
@@ -131,6 +132,7 @@ impl SandboxRuntime for Runtime {
 pub struct SandboxRuntimeBuilder {
     provider: Option<Arc<dyn SandboxProvider>>,
     workspace_config: Option<WorkspaceManagerConfig>,
+    run_registry: Option<Arc<RunRegistry>>,
 }
 
 impl std::fmt::Debug for SandboxRuntimeBuilder {
@@ -138,6 +140,10 @@ impl std::fmt::Debug for SandboxRuntimeBuilder {
         f.debug_struct("SandboxRuntimeBuilder")
             .field("provider", &self.provider.as_ref().map(|p| p.name()))
             .field("workspace_config", &self.workspace_config)
+            .field(
+                "run_registry",
+                &self.run_registry.as_ref().map(|r| r.dir().to_path_buf()),
+            )
             .finish()
     }
 }
@@ -153,6 +159,7 @@ impl SandboxRuntimeBuilder {
         Self {
             provider: None,
             workspace_config: None,
+            run_registry: None,
         }
     }
 
@@ -165,6 +172,15 @@ impl SandboxRuntimeBuilder {
     /// Configure the workspace manager.
     pub fn with_workspace_config(mut self, config: WorkspaceManagerConfig) -> Self {
         self.workspace_config = Some(config);
+        self
+    }
+
+    /// Publish every started sandbox to a cross-process run registry.
+    ///
+    /// Without this the runtime is the phase-1 single-process kernel: nothing
+    /// is written to disk and `cancel` only works in-process.
+    pub fn with_run_registry(mut self, registry: RunRegistry) -> Self {
+        self.run_registry = Some(Arc::new(registry));
         self
     }
 
@@ -188,6 +204,7 @@ impl SandboxRuntimeBuilder {
                 workspace_manager,
                 registry,
                 cleanup,
+                run_registry: self.run_registry,
             }),
         })
     }

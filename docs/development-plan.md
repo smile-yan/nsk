@@ -22,6 +22,7 @@
 | 15 | Windows Provider（§11） | ✅ 完成 | **Job Objects + 受限令牌 + AppContainer 隔离**：CREATE_SUSPENDED→作业分配→恢复、内存/进程数/CPU rate 硬限、UI 限制、整树终止、用量核算、完成端口限值事件（`oom_events`/`pids_limit_hits` → 确定性判定）；受限令牌 spawn（CreateProcessAsUserW + 自管管道 + 句柄继承白名单，探针功能验证后报 Available）；AppContainer profile + 容器 spawn（PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES）+ §11.5 真实安全验证（探针按域证明 fs 越权写拒绝/授权写允许与 network loopback 拒绝，`appcontainer_windows` 套件复核）；**fs/network 策略已接线**（能力按域声明、prepare 建 profile 并授权作用域、spawn 进容器、cleanup 删 profile）；windows CI 集成测试 |
 | 16 | macOS Provider（§12） | ✅ 完成 | **Seatbelt PoC**：sandbox-exec 拒绝式 profile（workspace 写隔离 + 网络策略 + setuid 拒绝 + 凭据库读拒绝）、探针功能验证（含读拒绝正负对照）、机制守门 + 进程内 `sandbox_init` 后备、supervisor 看门狗（kqueue 事件驱动 + 自适应采样 + 无宽限期击杀，内存/进程数反应式执行）、macOS 验收测试；macOS CI 覆盖 |
 | 17 | 使用示例集（文档/开发体验） | ✅ 完成 | [examples/](../examples/)（`nsk-examples`，workspace 成员）：6 个可运行单文件场景（隔离执行/资源限制/超时/事件/调度/CLI 代码路径）+ 示例目录 README，随 CI 编译与 clippy 检查 |
+| 18 | 跨进程控制面 + 磁盘限额档 | ✅ 完成 | **运行注册表 + 取消信箱**（`nsk-runtime::run_registry` / `tracker`）：每沙盒 `record.json`（原子替换）+ 1 s 心跳 + 250 ms 取消轮询，`nsk ps` / `nsk inspect --id` / `nsk cancel` 跨进程可用，终态记录先于结果公布写盘；**不引入常驻守护进程**。**磁盘**：评估结论为三平台均无非特权目录级硬配额（[disk-quota-evaluation.md](disk-quota-evaluation.md)），`disk_quota` 保持 `Unsupported`，新增 `disk_watchdog` 能力 + 运行时看门狗（自适应采样 200 ms–2 s、5 万条目预算、超限整树终止、`disk_limit_hits` 证据 → `DiskLimitExceeded`）。|
 
 > Linux 特定路径（bwrap/cgroups/seccomp 运行时行为）的开发机验证为
 > **编译验证 + 单元测试**；**运行时验收已由 Linux CI 执行并通过**
@@ -41,13 +42,29 @@
 
 ## 已知差异与后续项
 
-1. CLI `cancel` 子命令：单进程 CLI 中以 SIGINT→cancel 实现（`run` 期间
-   Ctrl-C）；守护进程式远程 cancel 超出第一阶段范围。
-2. `inspect` 读取 `run --json` 的结果文档（单进程 CLI 无跨进程注册表）。
+1. ~~CLI `cancel` 子命令~~ **已解决（2026-12-01）**：本地 Ctrl-C 之外，
+   `nsk cancel <id>` 可取消**任意进程**启动的沙盒。实现为**运行注册表 +
+   取消信箱**（属主把记录写到每用户状态目录，请求方投放 `cancel.request`，
+   属主轮询后走同一套 `lifecycle::cancel`）。**有意不引入常驻守护进程**：
+   取消必须由拥有进程树的进程执行，守护进程只会多一个需要被监督的生命周期
+   属主，且无法区分「取消」与「崩溃」。设计与限制见
+   [run-registry.md](run-registry.md)。
+2. ~~`inspect` 只读结果文档~~ **已解决（2026-12-01）**：`nsk inspect --id <id>`
+   读取注册表记录（运行中亦可读，退出码与 `run` 一致）；`nsk ps` 列出
+   存活/陈旧/已完成的运行。仍保留 `nsk inspect result.json` 旧用法。
+   「提交后进程退出、沙盒继续运行」需要守护进程 + 输出落盘 + 重连，属独立
+   特性，未纳入本次范围。
 3. seccomp allowlist：实验性、默认关闭（§10.8）；已完成 x86_64/aarch64
    内核头文件审计与 aarch64 运行时验证（`seccomp_linux` 测试，Linux CI
    对 x86_64 持续执行），其余部署环境启用前仍需按环境验证。
-4. 磁盘硬配额：无机制，咨询性扫描（NSK4000 诊断）。
+4. ~~磁盘硬配额：无机制，咨询性扫描（NSK4000 诊断）~~ **已评估并收口
+   （2026-12-01）**：`disk_quota` 仍为 `Unsupported`（三平台都无非特权的
+   目录级硬配额，事实与判据见 [disk-quota-evaluation.md](disk-quota-evaluation.md)），
+   但磁盘一档不再是「只扫描」——新增 `disk_watchdog` 能力与运行时看门狗：
+   工作目录用量自适应采样（200 ms–2 s，接近限额收紧到 500 ms）、5 万条目
+   预算（超预算只低估不误杀）、超限整树终止并写 `NSK4300`，状态由
+   `disk_limit_hits` 证据判定为 `DiskLimitExceeded`。反应式超调窗口如实声明
+   （实测 64 MiB 限额、极快写入时首个采样点 160 MiB 才击杀）。
 5. Windows：受限令牌 spawn 已接线（§11.4：CreateProcessAsUserW +
    自管管道 + PROC_THREAD_ATTRIBUTE_HANDLE_LIST 继承白名单，探针经真实
    受限 spawn 功能验证后 privilege_dropping 报 Available）。

@@ -48,7 +48,9 @@ Monitor → Collect（cgroup 指标合并）→ Cleanup（cgroup destroy 幂等�
 ## 已知边界
 
 - cgroup 委托是硬前提：无委托时 `require_cgroup` 拒绝，未要求时降级 rlimit 并记录诊断；
-- 磁盘配额咨询性（§7.4）；
+- 磁盘无硬配额（project quota 需 `prjquota` 挂载 + CAP_SYS_ADMIN，见
+  [disk-quota-evaluation.md](disk-quota-evaluation.md)）：由运行时工作目录
+  看门狗反应式执行，`disk_limit_hits` 证据判定 `DiskLimitExceeded`（§7.4）；
 - seccomp 允许列表默认关闭（见 docs/security-model.md）；已完成 aarch64
   运行时验证（Docker）并接入 Linux CI（x86_64）持续验证，其余环境启用前
   需按 §10.8 自行验证。

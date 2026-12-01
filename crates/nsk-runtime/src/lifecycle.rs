@@ -155,7 +155,7 @@ pub(crate) async fn start(
         .spawn(
             prepared,
             SpawnContext {
-                policy,
+                policy: policy.clone(),
                 events: Some(tap_tx),
             },
         )
@@ -171,9 +171,42 @@ pub(crate) async fn start(
     info!(id = %entry.id, pid = running.process.pid(), provider = running.provider_name, "sandbox started");
     entry.emit(SandboxEvent::Started);
 
+    // A cancel can arrive between publishing the record and this point (the
+    // process tree now exists, so honour the request immediately instead of
+    // waiting for the driver to notice).
+    if entry.cancel.is_cancelled() {
+        running.process.cancel();
+    }
+
     // Store the running handle, flip to Running, and spawn the driver.
     *entry.running.lock().unwrap_or_else(|p| p.into_inner()) = Some(running.clone());
     entry.transition(SandboxState::Running)?;
+
+    // Reactive disk enforcement (§6.4 ladder, docs/disk-quota-evaluation.md):
+    // no portable hard per-directory quota exists, so the runtime samples the
+    // workspace and kills the tree on exceed.
+    let disk_limit = policy.requested.resources.max_disk_bytes;
+    if disk_limit > 0 {
+        let workspace_root = entry
+            .workspace
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .map(|ws| ws.root.clone());
+        if let Some(root) = workspace_root {
+            let evidence = crate::disk_watchdog::arm(
+                entry.clone(),
+                provider.clone(),
+                running.clone(),
+                root,
+                disk_limit,
+            );
+            *entry
+                .disk_evidence
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = Some(evidence);
+        }
+    }
 
     let driver_entry = entry.clone();
     let driver_provider = provider.clone();
@@ -208,6 +241,24 @@ async fn drive_to_completion(
     usage.stdout_bytes = stdout_bytes;
     usage.stderr_bytes = stderr_bytes;
     usage.cpu_time = provider_usage.cpu_time.or(None);
+    // Merge the disk watchdog's observation (peaks + limit evidence).
+    let disk_evidence = entry
+        .disk_evidence
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone();
+    if let Some(ev) = &disk_evidence {
+        if let Some(peak) = ev.peak_bytes() {
+            usage.disk_usage_bytes = Some(match usage.disk_usage_bytes {
+                Some(provider_peak) => provider_peak.max(peak),
+                None => peak,
+            });
+        }
+        let hits = ev.limit_hits();
+        if hits > 0 {
+            usage.disk_limit_hits = Some(hits);
+        }
+    }
     *entry.last_usage.lock().unwrap_or_else(|p| p.into_inner()) = Some(usage.clone());
     entry.emit(SandboxEvent::ResourceUsage(usage.clone()));
 
@@ -263,6 +314,17 @@ async fn drive_to_completion(
     // Completed.
     let _ = entry.transition(SandboxState::Completed);
     let result = Arc::new(result);
+    // Publish the terminal record *before* announcing the result: a process
+    // that exits as soon as it observes the result would otherwise cut the
+    // write off mid-flight and leave a "running" record behind.
+    if let Some(tracker) = entry
+        .tracker
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone()
+    {
+        tracker.finalize(&entry, Some(&result));
+    }
     entry.set_result(result.clone());
     // CleanupCompleted is emitted by the CleanupManager itself.
     info!(id = %entry.id, status = ?result.status, wall_ms = result.resource_usage.wall_time.as_millis(), "sandbox completed");
@@ -291,6 +353,8 @@ fn derive_status(outcome: &ExecOutcome, usage: &ResourceUsage, cancelled: bool) 
                         SandboxStatus::MemoryLimitExceeded
                     } else if usage.pids_limit_hits.unwrap_or(0) > 0 {
                         SandboxStatus::ProcessLimitExceeded
+                    } else if usage.disk_limit_hits.unwrap_or(0) > 0 {
+                        SandboxStatus::DiskLimitExceeded
                     } else {
                         SandboxStatus::NonZeroExit
                     }
@@ -317,6 +381,10 @@ fn derive_status(outcome: &ExecOutcome, usage: &ResourceUsage, cancelled: bool) 
             }
             if usage.pids_limit_hits.unwrap_or(0) > 0 {
                 return SandboxStatus::ProcessLimitExceeded;
+            }
+            // Watchdog-confirmed workspace overflow (§7.4 evidence).
+            if usage.disk_limit_hits.unwrap_or(0) > 0 {
+                return SandboxStatus::DiskLimitExceeded;
             }
             match outcome.exit.exit_code {
                 Some(0) => SandboxStatus::Success,

@@ -254,9 +254,11 @@ pub async fn probe_with_config(config: &LinuxProviderConfig) -> PlatformCapabili
     caps.resources.memory_watchdog = CapabilityStatus::Unsupported;
     caps.resources.process_watchdog = CapabilityStatus::Unsupported;
     caps.resources.disk_quota = CapabilityStatus::Unsupported;
+    caps.resources.disk_watchdog = CapabilityStatus::Available;
     diagnostics.push(Diagnostic::warning(
         codes::RESOURCE_LIMIT_UNAVAILABLE,
-        "hard workspace disk quota is not available in phase 1 (advisory scanning only)",
+        "no hard workspace disk quota (no per-directory accounting without privileged \
+         project quotas); the runtime's workspace watchdog enforces the limit reactively",
     ));
 
     for d in &diagnostics {

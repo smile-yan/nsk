@@ -187,16 +187,61 @@
 ## 四、架构性已知差异(第一阶段范围外,按需排期)
 
 来源:[docs/development-plan.md](docs/development-plan.md) 已知差异
-第 1、2、4 条。
+第 1、2、4 条。**2026-12-01:三项全部收口**(注册表 + 跨进程取消以「运行期
+控制端点 + 取消信箱」实现,明确不引入常驻守护进程;磁盘限额经评估无可用的
+非特权目录级硬配额,落地为反应式看门狗)。
 
-- [ ] **守护进程式远程 cancel**:当前 `cancel` 仅单进程 CLI 内实现
-      (`run` 期间 Ctrl-C → SIGINT → cancel);跨进程/远程取消需要
-      守护进程与注册表,超出第一阶段范围。
-- [ ] **跨进程注册表**:当前 `inspect` 只能读取 `run --json` 的结果
-      文档;若支持守护进程模式需一并设计跨进程运行状态注册表。
-- [ ] **磁盘硬配额**:当前无强制机制,仅有咨询性扫描(NSK4000 诊断);
-      评估是否引入配额机制(如 Windows disk quota / Linux project
-      quota)或维持咨询性。
+- [x] **跨进程注册表**:2026-12-01 完成。新增
+      `nsk-runtime/src/run_registry.rs`(每沙盒 `runs/<id>/record.json`,
+      同目录临时文件 + rename 原子替换,Unix 上目录 `0700`,未见
+      `NSK_STATE_DIR` 时按 `%LOCALAPPDATA%` / `$XDG_STATE_HOME` /
+      `~/.local/state` 解析;`schema` 版本不符的记录被忽略而非误读,
+      `list` 跳过损坏记录)+ `tracker.rs`(属主侧发布:1 s 心跳、
+      状态变化即发、终态记录先于结果公布写盘、写锁防止慢心跳覆盖终态;
+      每次 `start` 修剪 24 h 前的终态记录)。CLI 新增 `nsk ps`
+      (`--all`/`--json`,默认只列 live/stale)、`nsk inspect --id`
+      (运行中亦可读,退出码与 `run` 一致)、支持唯一前缀匹配。旧用法
+      `nsk inspect result.json` 不变。设计与限制见
+      [docs/run-registry.md](docs/run-registry.md)。
+- [x] **远程取消(跨进程,无守护进程)**:2026-12-01 完成。取消表达为运行
+      目录里的 `cancel.request` 文件,属主控制循环每 250 ms 轮询,发现后走
+      **同一套** `lifecycle::cancel`(token + 进程组 SIGTERM→grace→SIGKILL)、
+      写 `NSK5003` 诊断,语义与本地取消一致。**有意不引入常驻守护进程**:
+      取消必须由拥有进程树的进程执行(它持有 supervisor/cgroup/Job Object/
+      Seatbelt profile 与唯一权威子进程视图),守护进程只会多一个需要被监督
+      的生命周期属主,且无法区分「取消」与「崩溃」——结论与取舍写在
+      run-registry.md §1。存活判定用**心跳**(1 s 刷新、>5 s 判 stale),
+      不做 pid 探活(pid 复用会误伤无关进程);stale 记录拒绝取消并提示
+      `nsk cleanup`。`nsk run` 启动即把 id 打到 stderr,`--no-registry`
+      退回单进程行为;Ctrl-C 由「直接退出」改为「`runtime.cancel` + 等待
+      终态」(旧实现丢弃 future,子进程树可能残留)。测试:
+      `nsk-runtime/tests/registry_integration.rs`(心跳、信箱取消、
+      终态记录、未启用不写盘、已完成拒绝取消)+ `nsk-cli/tests/
+      remote_control.rs`(真实两进程:一处 `run`、另一处 `ps`→`cancel`
+      →`inspect --id`,断言退出码 130 与终态记录)。
+- [x] **磁盘硬配额 → 评估 + 反应式落地**:2026-12-01 完成。新增
+      [docs/disk-quota-evaluation.md](docs/disk-quota-evaluation.md):以
+      「非特权 / 目录粒度 / 写入即拒 / 可观测」四条判据逐平台评估——
+      Linux 的 cgroup v2 `io` 只有带宽、ext4/XFS project quota 需
+      `prjquota` 挂载 + CAP_SYS_ADMIN、`RLIMIT_FSIZE` 是单文件粒度;
+      Windows NTFS 配额是「卷 + 用户」、Job Object 无磁盘维度;
+      macOS APFS 配额是「卷」粒度、Seatbelt 无容量规则。结论:**没有**
+      可用的非特权目录级硬配额,故 `disk_quota` 继续如实报
+      `Unsupported`,但磁盘一档不再是「只扫描」:`ResourceCapabilities`
+      新增 `disk_watchdog`(各 Provider 探针报 `Available`),策略阶梯把
+      disk 限额记为 `Available` + mechanism「workspace usage watchdog」
+      并写 `NSK4001` 降级告警;执行侧新增
+      `nsk-runtime/src/disk_watchdog.rs`(不跟随符号链接的目录扫描、
+      单次 5 万条目预算(超预算只低估不误杀)、间隔随扫描耗时自适应
+      200 ms–2 s 且接近 80% 限额时收紧到 500 ms 上限、超限整树终止 +
+      `NSK4300` + `LimitExceeded(Disk)`),`ResourceUsage` 新增
+      `disk_limit_hits`,`derive_status` 以该证据判定 `DiskLimitExceeded`
+      (无证据仍是 `NonZeroExit`,§7.4 不变)。测试:`disk_watchdog` 单测
+      (扫描/预算/符号链接/自适应间隔/证据)+
+      `nsk-runtime/tests/disk_limit_integration.rs`(24 MiB 写入 vs
+      8 MiB 限额 → `DiskLimitExceeded` 且 `disk_limit_hits >= 1`;
+      4 MiB 写入 → 正常成功且记录峰值)。反应式超调如实记录(实测
+      64 MiB 限额下极快写入在首个采样点已达 160 MiB)。
 
 ## 五、文档与工程维护
 
@@ -249,6 +294,24 @@
   macOS 探针相关用例失败，原因是本会话进程自身在沙箱内、`sandbox_apply`
   返回 `EPERM`（[docs/testing.md](docs/testing.md) 已记录的环境约束），
   非代码回归；对应成功分支由 macOS CI 覆盖。
+- 2026-12-01 **第四节(架构性已知差异)三项全部收口**:跨进程注册表、
+  远程取消(以运行注册表 + 取消信箱实现,明确不引入常驻守护进程并记录
+  取舍)、磁盘限额(评估 + 看门狗落地,`disk_quota` 仍 `Unsupported`)。
+  随之调整 `docs/development-plan.md` 已知差异 1/2/4、架构/生命周期/
+  安全模型/测试文档与 README;新增 `docs/run-registry.md`、
+  `docs/disk-quota-evaluation.md`。
+- 2026-12-01 顺带修复两处与上述改动直接相关的缺陷:**CLI 日志改写到
+  stderr**(原先 tracing 写 stdout,`--json` 输出前会被 WARN 行污染,
+  任何 JSON 消费者都会解析失败);**CLI `run` 的 Ctrl-C 改为真正取消**
+  (原先在 `select!` 中直接返回 130 并丢弃执行 future,子进程树可能残留
+  且不会写终态记录)。
+- 2026-12-01 测试口径:`cargo test --workspace -- --list` 为 **383 项**
+  (含 6 项 `#[ignore]`:压力 5 项 + macOS 后备验证 1 项);本机仍为 6+1 项 macOS 探针相关用例失败(会话自身
+  在沙箱内 → `sandbox_apply` 返回 `EPERM`,见
+  [docs/testing.md](docs/testing.md)),非代码回归。跨平台 383 项之外,
+  `cargo check --workspace --all-targets` 对
+  `x86_64-pc-windows-msvc` 与 `x86_64-unknown-linux-gnu` 通过,
+  `cargo clippy --workspace --all-targets` 无告警。
 - 代码中无 TODO/FIXME/XXX 注释残留(已全量 grep 确认),所有待办均
   汇聚在文档层。
 - 能力报告原则:以上能力项完成并验证前,Provider 如实上报

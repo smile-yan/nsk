@@ -39,6 +39,11 @@ cargo run -p nsk-cli -- run --provider mock --no-isolation -- /bin/echo hi
 cargo run -p nsk-cli -- run --provider mock --no-isolation --json -- /bin/echo hi > result.json
 cargo run -p nsk-cli -- inspect result.json
 
+# 跨进程控制：一条命令在跑，另一终端查看/取消
+cargo run -p nsk-cli -- ps                     # 存活 + 陈旧（--all 含已完成）
+cargo run -p nsk-cli -- inspect --id <id>      # 读运行注册表记录（运行中也可读）
+cargo run -p nsk-cli -- cancel <id>            # 由属主进程执行取消，等终态
+
 # 回收崩溃残留的内核工作目录
 cargo run -p nsk-cli -- cleanup --dry-run
 cargo run -p nsk-cli -- cleanup --yes
@@ -74,6 +79,8 @@ nsk-core ─ nsk-policy ─ nsk-workspace ─ nsk-resource ─ nsk-supervisor
 ```
 
 详情：[docs/architecture.md](docs/architecture.md) ·
+跨进程控制：[docs/run-registry.md](docs/run-registry.md) ·
+磁盘限额评估：[docs/disk-quota-evaluation.md](docs/disk-quota-evaluation.md) ·
 安全模型：[docs/security-model.md](docs/security-model.md) ·
 Linux Provider：[docs/linux-provider.md](docs/linux-provider.md) ·
 macOS Provider：[docs/macos-provider.md](docs/macos-provider.md) ·
@@ -86,6 +93,12 @@ Windows Provider：[docs/windows-provider.md](docs/windows-provider.md)。
 | Linux | ✅（mount ns） | ✅（net ns） | ✅ cgroup v2 | ✅ cgroup pids | ✅ cgroup cpu.max | bubblewrap + cgroups |
 | macOS | ✅ 写隔离（Seatbelt）+ 凭据库读拒绝 | ✅（Seatbelt） | ⚠️ 看门狗（事件驱动） | ⚠️ 看门狗（事件驱动） | ⚠️ 配额降级告警（cpu_time 经 rlimit） | sandbox-exec（缺失时退到进程内 sandbox_init）+ supervisor 看门狗（kqueue） |
 | Windows | ✅（AppContainer ACL） | ✅（AppContainer 零 capability） | ✅ Job Object | ✅ Job Object | ✅ Job Object CPU rate 硬顶 | CREATE_SUSPENDED → 作业分配 + 受限令牌 + AppContainer 容器 |
+
+**磁盘**：三平台一致——无硬配额（`disk_quota` 如实报 `Unsupported`），执行侧为
+运行时工作目录看门狗（`disk_watchdog`）：自适应采样 200 ms–2 s、5 万条目预算、
+超限整树终止、`disk_limit_hits` 证据判定 `DiskLimitExceeded`（诊断 `NSK4300`）。
+反应式超调窗口与逐平台机制事实见
+[docs/disk-quota-evaluation.md](docs/disk-quota-evaluation.md)。
 
 ⚠️ = 反应式执行（有超调窗口，诊断明示）；macOS 的看门狗已事件化
 （kqueue `NOTE_FORK`/`NOTE_EXIT` 判进程数、内存按增长率 3–10 ms 采样（启动期固定 3 ms）、
@@ -110,11 +123,14 @@ CPU 配额无强制机制，降级为告警并明示（cpu_time 经 rlimit 仍�
 - **机制阶梯**：每个资源限制经阶梯解析（cgroup → Job Object → rlimit → 看门狗），applied policy 记录实际执行的机制；
 - **纵深防御**：隔离机制 + rlimits + 有界输出 + 进程树终止同时生效；
 - **确定性状态判定**：OOM/PID 超限仅由内核事件或 Provider 确认证据判定，退出码永不臆断；
-- **路径安全**：canonical + symlink 逃逸检测 + 清理不跟随链接 + 用户目录永不删除。
+- **路径安全**：canonical + symlink 逃逸检测 + 清理不跟随链接 + 用户目录永不删除；
+- **跨进程控制面**：运行注册表 + 取消信箱（每用户状态目录 `0700`、原子替换、
+  心跳判活、绝不用 pid 推断存活、取消由属主走正常生命周期）——见
+  [docs/run-registry.md](docs/run-registry.md)。
 
 ## 测试
 
-344 项测试（macOS 主机实测；Windows 主机另含 8 项仅 Windows 编译的单测与 5 项 AppContainer 套件）：单元、集成、安全（攻击矩阵）、压力（`--ignored`）、恢复，
+383 项测试（macOS 主机实测；Windows 主机另含 8 项仅 Windows 编译的单测与 5 项 AppContainer 套件）：单元、集成、安全（攻击矩阵）、压力（`--ignored`）、恢复、跨进程控制（真实两进程 `ps`/`cancel`）、磁盘看门狗，
 外加平台验收（Linux §20.2 隔离矩阵、macOS Seatbelt 验收、Windows Job
 Object + AppContainer 隔离验收）。所有涉及进程的测试共享单一 runtime 以避免
 SIGCHLD 竞争。详见 [docs/testing.md](docs/testing.md)。

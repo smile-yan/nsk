@@ -11,6 +11,7 @@ use nsk_provider::traits::SandboxProvider;
 
 mod capabilities;
 mod cleanup;
+mod control;
 mod doctor;
 mod inspect;
 mod report;
@@ -99,15 +100,61 @@ enum Commands {
         /// Emit the full result as JSON.
         #[arg(long)]
         json: bool,
+        /// Run-registry state directory (default: $NSK_STATE_DIR or the
+        /// per-user state directory). The sandbox is published there so other
+        /// processes can `ps`/`inspect`/`cancel` it.
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
+        /// Do not publish the run to the registry (single-process mode).
+        #[arg(long)]
+        no_registry: bool,
         /// The program and its arguments (after `--`).
         #[arg(last = true, required = true)]
         command: Vec<String>,
     },
-    /// Render a stored run result (from `run --json > result.json`).
+    /// Render a stored run result or a live registry record.
     Inspect {
-        /// Path to the result JSON document.
-        #[arg(required = true)]
-        result_file: PathBuf,
+        /// Path to a stored result JSON document (`run --json > result.json`).
+        #[arg(conflicts_with = "id")]
+        result_file: Option<PathBuf>,
+        /// Sandbox id (or unique prefix) to inspect in the run registry.
+        #[arg(long, conflicts_with = "result_file")]
+        id: Option<String>,
+        /// Run-registry state directory (default: $NSK_STATE_DIR or the
+        /// per-user state directory).
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
+        /// Emit the record as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// List sandboxes tracked by the run registry (any process).
+    Ps {
+        /// Include finished sandboxes (default: live and stale only).
+        #[arg(long)]
+        all: bool,
+        /// Emit JSON instead of a table.
+        #[arg(long)]
+        json: bool,
+        /// Run-registry state directory (default: $NSK_STATE_DIR or the
+        /// per-user state directory).
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
+    },
+    /// Cancel a sandbox started by any process (waits for its final state).
+    Cancel {
+        /// Sandbox id or unique id prefix (see `nsk ps`).
+        id: String,
+        /// Seconds to wait for the terminal record.
+        #[arg(long, default_value_t = control::CANCEL_TIMEOUT.as_secs())]
+        timeout: u64,
+        /// Emit the final record as JSON.
+        #[arg(long)]
+        json: bool,
+        /// Run-registry state directory (default: $NSK_STATE_DIR or the
+        /// per-user state directory).
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
     },
     /// Find and remove stale kernel-owned workspaces (recovery tooling).
     Cleanup {
@@ -120,6 +167,10 @@ enum Commands {
         /// Actually remove stale workspaces.
         #[arg(long)]
         yes: bool,
+        /// Run-registry state directory (finished records older than a day
+        /// are pruned together with stale workspaces).
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
     },
 }
 
@@ -144,10 +195,44 @@ fn make_provider(choice: ProviderChoice) -> Result<Arc<dyn SandboxProvider>, Str
     }
 }
 
+/// Open the run registry, degrading to single-process mode with a warning
+/// when the state directory is unusable: a sandbox must never refuse to run
+/// just because its diagnostics cannot be published.
+fn open_registry(state_dir: Option<PathBuf>) -> Option<nsk_runtime::RunRegistry> {
+    let dir = state_dir.unwrap_or_else(nsk_runtime::default_state_dir);
+    match nsk_runtime::RunRegistry::new(&dir) {
+        Ok(registry) => Some(registry),
+        Err(e) => {
+            eprintln!(
+                "warning: run registry unavailable at {}: {e}",
+                dir.display()
+            );
+            None
+        }
+    }
+}
+
+/// Registry for commands that cannot work without one.
+fn require_registry(state_dir: Option<PathBuf>) -> nsk_runtime::RunRegistry {
+    let dir = state_dir.unwrap_or_else(nsk_runtime::default_state_dir);
+    match nsk_runtime::RunRegistry::new(&dir) {
+        Ok(registry) => registry,
+        Err(e) => {
+            eprintln!("cannot open run registry at {}: {e}", dir.display());
+            std::process::exit(4);
+        }
+    }
+}
+
 fn init_tracing() {
     use tracing_subscriber::EnvFilter;
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn"));
-    let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
+    // Logs go to stderr: stdout carries machine-readable output (`--json`),
+    // and a warning line in front of a JSON document breaks every consumer.
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr)
+        .try_init();
 }
 
 #[tokio::main]
@@ -221,6 +306,8 @@ async fn main() {
             no_isolation,
             relax_unsupported,
             json,
+            state_dir,
+            no_registry,
             command,
         } => {
             let provider = match make_provider(provider) {
@@ -302,7 +389,15 @@ async fn main() {
                 }
             }
 
-            let runtime = match run::build_runtime(provider).await {
+            // Publish the run cross-process unless explicitly disabled: this
+            // is what makes `nsk ps` / `nsk cancel` work from another shell.
+            let registry = if no_registry {
+                None
+            } else {
+                open_registry(state_dir)
+            };
+
+            let runtime = match run::build_runtime(provider, registry).await {
                 Ok(rt) => rt,
                 Err(e) => {
                     eprintln!("runtime init failed: {e}");
@@ -319,19 +414,92 @@ async fn main() {
             }
         }
 
-        Commands::Inspect { result_file } => match inspect::inspect(&result_file) {
-            Ok(code) => std::process::exit(code),
-            Err(e) => {
+        Commands::Inspect {
+            result_file,
+            id,
+            state_dir,
+            json,
+        } => {
+            let outcome = match (result_file, id) {
+                (Some(path), _) => inspect::inspect(&path),
+                (None, Some(target)) => {
+                    let registry = require_registry(state_dir);
+                    inspect::inspect_record(&registry, &target, json)
+                }
+                (None, None) => Err(
+                    "give a result file (`nsk inspect result.json`) or --id <sandbox-id>".into(),
+                ),
+            };
+            match outcome {
+                Ok(code) => std::process::exit(code),
+                Err(e) => {
+                    eprintln!("{e}");
+                    std::process::exit(4);
+                }
+            }
+        }
+
+        Commands::Ps {
+            all,
+            json,
+            state_dir,
+        } => {
+            let registry = require_registry(state_dir);
+            if json {
+                let views = match registry.list() {
+                    Ok(v) => v,
+                    Err(e) => {
+                        eprintln!("cannot read run registry: {e}");
+                        std::process::exit(4);
+                    }
+                };
+                let views: Vec<_> = if all {
+                    views
+                } else {
+                    views
+                        .into_iter()
+                        .filter(|v| v.liveness != nsk_runtime::RunLiveness::Finished)
+                        .collect()
+                };
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&views).unwrap_or_default()
+                );
+            } else if let Err(e) = control::print_list(&registry, all) {
                 eprintln!("{e}");
                 std::process::exit(4);
             }
-        },
+        }
+
+        Commands::Cancel {
+            id,
+            timeout,
+            json,
+            state_dir,
+        } => {
+            let registry = require_registry(state_dir);
+            match control::cancel(
+                &registry,
+                &id,
+                std::time::Duration::from_secs(timeout),
+                json,
+            )
+            .await
+            {
+                Ok(code) => std::process::exit(code),
+                Err(e) => {
+                    eprintln!("{e}");
+                    std::process::exit(4);
+                }
+            }
+        }
 
         Commands::Cleanup {
             base_dir,
             dry_run,
             yes,
-        } => match cleanup::run_cleanup(base_dir, dry_run, yes) {
+            state_dir,
+        } => match cleanup::run_cleanup(base_dir, dry_run, yes, state_dir) {
             Ok(_) => {}
             Err(e) => {
                 eprintln!("cleanup failed: {e}");

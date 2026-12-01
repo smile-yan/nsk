@@ -35,7 +35,7 @@
 > | 10 | Linux MVP（§20 端到端验收测试） | ✅ 完成* |
 > | 11 | Scheduler（FIFO + 全局并发预算 + 取消） | ✅ 完成 |
 > | 12 | Diagnostics（能力报告 / 诊断码 / tracing） | ✅ 完成 |
-> | 13 | CLI（doctor / capabilities / run / inspect / cleanup） | ✅ 完成 |
+> | 13 | CLI（doctor / capabilities / run / ps / cancel / inspect / cleanup） | ✅ 完成 |
 > | 14 | Stability & Security（安全 / 压力 / 恢复测试矩阵） | ✅ 完成* |
 > | 15 | Windows Provider | ✅ 完成（Job Objects + 受限令牌 spawn + AppContainer fs/network 隔离 + 完成端口限值事件判定，windows CI 运行时验收） |
 > | 16 | macOS Provider | ✅ 完成（Seatbelt PoC + 看门狗，macOS 本机 + CI 验收） |
@@ -49,20 +49,20 @@
 > 3. **Workspace 所有权规则强化**：用户提供的 workspace 目录**永不**被内核删除（即使 `cleanup_on_exit`），记录 `NSK7001` 诊断——删除调用者目录不是沙盒的决策。
 > 4. **正常退出路径增加进程组清扫**（§8.4 进程残留）：主进程退出后对进程组残留成员 SIGKILL（守护进程/孤儿清除），已由安全测试验证。
 > 5. **seccomp allowlist 为实验性且默认关闭**（§10.8 谨慎原则）：BPF 生成器有结构测试 + 语义解释器测试，默认动作 EPERM（遗漏只影响兼容性不影响安全面）；已完成 aarch64 运行时验证并接入 Linux CI（x86_64）持续验证（`nsk-provider-linux/tests/seccomp_linux.rs`），其余目标环境验证后方可启用。
-> 6. **CLI cancel**：单进程 CLI 中以 `run` 期间 SIGINT→cancel 实现；守护进程式远程 cancel 超出第一阶段。`inspect` 读取 `run --json` 结果文档。
+> 6. **取消与检查的跨进程化（第二阶段）**：`run` 期间 SIGINT→cancel 之外，新增**跨进程运行注册表 + 取消信箱**（`nsk-runtime::run_registry`）——属主进程把 `record.json` 写到每用户状态目录并以 1 s 心跳刷新，`nsk ps` / `nsk inspect --id` 读记录，`nsk cancel <id>` 投放请求由属主走同一套生命周期取消。**不引入常驻守护进程**：取消必须由拥有进程树的进程执行，守护进程只会多出一个需要被监督的生命周期属主，且无法区分「取消」与「崩溃」。详见 [docs/run-registry.md](docs/run-registry.md)。
 > 7. **Supervisor 配置翻译集中在 `nsk_provider::traits::supervisor_config`**：wall-time / 输出限额 / terminate_on_limit 由 EffectivePolicy 统一推导，各 Provider 强制语义一致。
 >
 > ### 已知边界（诚实声明）
 >
 > - Mock Provider 无任何隔离（测试/开发专用），策略引擎默认拒绝其执行任何要求隔离的策略；CLI 需显式 `--provider mock --no-isolation` 并打印警告。
-> - 磁盘限额为咨询性扫描（cgroups 无目录配额机制），诊断 `NSK4000` 明示。
+> - 磁盘限额**无硬配额**：cgroup v2 的 `io` 控制器只做带宽、NTFS 配额是「卷 + 用户」、APFS 配额是「卷」，均非非特权的目录级机制（评估见 [docs/disk-quota-evaluation.md](docs/disk-quota-evaluation.md)）。因此 `disk_quota` 如实报 `Unsupported`，实际执行降级为**运行时工作目录用量看门狗**（`disk_watchdog = Available`）：自适应采样、超限整树终止、以 `disk_limit_hits` 证据判定 `DiskLimitExceeded`（诊断 `NSK4300`），反应式超调窗口如实声明。
 > - cgroup attach 存在极短竞态窗口（spawn 后写 `cgroup.procs`），attach 失败即杀（fail-closed）。
 > - 多 tokio runtime 进程内并发使用 `tokio::process` 会竞争进程全局 SIGCHLD 处理器——内核自身单 runtime 使用；测试已按共享 runtime 模式编写。
 >
 > ### 运行方式
 >
 > ```sh
-> cargo test --workspace                                   # 318 项测试
+> cargo test --workspace                                   # 383 项测试
 > cargo test -p nsk-runtime --test stress -- --ignored     # 压力测试
 > cargo test -p nsk-provider-linux --test isolation_linux  # Linux 隔离验收（§20.2）
 > cargo run -p nsk-cli -- doctor                           # 环境诊断

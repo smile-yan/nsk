@@ -44,6 +44,28 @@ impl fmt::Display for SandboxId {
     }
 }
 
+/// Parsing failures carry the offending text so CLI errors can quote it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdParseError(pub String);
+
+impl fmt::Display for IdParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "not a sandbox id (want a UUID): {}", self.0)
+    }
+}
+
+impl std::error::Error for IdParseError {}
+
+impl std::str::FromStr for SandboxId {
+    type Err = IdParseError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Uuid::parse_str(s.trim())
+            .map(SandboxId)
+            .map_err(|_| IdParseError(s.to_string()))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -67,5 +89,16 @@ mod tests {
         let json = serde_json::to_string(&id).unwrap();
         let back: SandboxId = serde_json::from_str(&json).unwrap();
         assert_eq!(id, back);
+    }
+
+    #[test]
+    fn parses_from_text_and_rejects_junk() {
+        let id = SandboxId::new();
+        let parsed: SandboxId = id.to_string().parse().expect("roundtrip");
+        assert_eq!(parsed, id);
+        // Whitespace from copy/paste is tolerated.
+        let padded: SandboxId = format!(" {id} \n").parse().expect("trimmed");
+        assert_eq!(padded, id);
+        assert!("not-a-uuid".parse::<SandboxId>().is_err());
     }
 }

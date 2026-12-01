@@ -243,6 +243,9 @@ async fn probe_capabilities_windows() -> PlatformCapabilities {
             process_watchdog: CapabilityStatus::Unsupported,
             process_tree_kill: job_objects,
             disk_quota: CapabilityStatus::Unsupported,
+            // Runtime-level workspace scan + kill; independent of the
+            // Windows mechanisms above.
+            disk_watchdog: CapabilityStatus::Available,
         },
         security: SecurityCapabilities {
             seccomp: CapabilityStatus::Unsupported,
@@ -270,6 +273,7 @@ pub fn probe_capabilities_off_host() -> PlatformCapabilities {
             process_watchdog: CapabilityStatus::Unsupported,
             process_tree_kill: CapabilityStatus::Unsupported,
             disk_quota: CapabilityStatus::Unsupported,
+            disk_watchdog: CapabilityStatus::Unsupported,
         },
         security: SecurityCapabilities::unsupported(),
         diagnostics: vec![Diagnostic::warning(

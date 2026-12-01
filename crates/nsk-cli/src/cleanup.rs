@@ -3,6 +3,48 @@
 
 use nsk_workspace::manager::{WorkspaceManager, WorkspaceManagerConfig};
 
+use nsk_runtime::run_registry::{RunLiveness, RunRegistry, TERMINAL_RETENTION};
+
+/// Prune finished run records past the retention window (best effort: a
+/// missing or unreadable registry never blocks workspace recovery).
+fn prune_registry(state_dir: Option<std::path::PathBuf>, dry_run: bool) {
+    let dir = state_dir.unwrap_or_else(nsk_runtime::default_state_dir);
+    let registry = match RunRegistry::new(&dir) {
+        Ok(registry) => registry,
+        Err(e) => {
+            eprintln!(
+                "warning: run registry unavailable at {}: {e}",
+                dir.display()
+            );
+            return;
+        }
+    };
+    if dry_run {
+        let cutoff = nsk_runtime::run_registry::now_ms()
+            .saturating_sub(TERMINAL_RETENTION.as_millis() as u64);
+        match registry.list() {
+            Ok(views) => {
+                let count = views
+                    .iter()
+                    .filter(|v| {
+                        v.liveness == RunLiveness::Finished && v.record.updated_at_ms < cutoff
+                    })
+                    .count();
+                if count > 0 {
+                    println!("dry run: {count} finished run record(s) would be pruned");
+                }
+            }
+            Err(e) => eprintln!("warning: cannot read run registry: {e}"),
+        }
+        return;
+    }
+    match registry.prune_terminal(TERMINAL_RETENTION) {
+        Ok(0) => {}
+        Ok(n) => println!("pruned {n} finished run record(s)"),
+        Err(e) => eprintln!("warning: cannot prune run registry: {e}"),
+    }
+}
+
 /// Scan and optionally remove stale workspaces.
 ///
 /// Returns (found, removed) counts. Removal only touches directories the
@@ -11,7 +53,11 @@ pub fn run_cleanup(
     base_dir: Option<std::path::PathBuf>,
     dry_run: bool,
     assume_yes: bool,
+    state_dir: Option<std::path::PathBuf>,
 ) -> Result<(usize, usize), String> {
+    // Finished run records are diagnostics, not kernel resources: they are
+    // pruned on the same pass but never gate the workspace cleanup result.
+    prune_registry(state_dir, dry_run);
     let manager = WorkspaceManager::new(match base_dir {
         Some(dir) => WorkspaceManagerConfig {
             base_dir: Some(dir),
@@ -73,8 +119,13 @@ mod tests {
         let ws = base.path().join("nsk-workspaces/nsk-ws-stale1234");
         std::fs::create_dir_all(&ws).unwrap();
 
-        let (found, removed) =
-            run_cleanup(Some(base.path().to_path_buf()), true, false).expect("cleanup");
+        let (found, removed) = run_cleanup(
+            Some(base.path().to_path_buf()),
+            true,
+            false,
+            Some(base.path().join("state")),
+        )
+        .expect("cleanup");
         assert_eq!(found, 1);
         assert_eq!(removed, 0);
         assert!(ws.exists());
@@ -86,8 +137,13 @@ mod tests {
         let ws = base.path().join("nsk-workspaces/nsk-ws-gone");
         std::fs::create_dir_all(&ws).unwrap();
 
-        let (found, removed) =
-            run_cleanup(Some(base.path().to_path_buf()), false, true).expect("cleanup");
+        let (found, removed) = run_cleanup(
+            Some(base.path().to_path_buf()),
+            false,
+            true,
+            Some(base.path().join("state")),
+        )
+        .expect("cleanup");
         assert_eq!((found, removed), (1, 1));
         assert!(!ws.exists());
     }
@@ -98,8 +154,13 @@ mod tests {
         let foreign = base.path().join("nsk-workspaces/my-important-data");
         std::fs::create_dir_all(&foreign).unwrap();
 
-        let (found, _) =
-            run_cleanup(Some(base.path().to_path_buf()), false, true).expect("cleanup");
+        let (found, _) = run_cleanup(
+            Some(base.path().to_path_buf()),
+            false,
+            true,
+            Some(base.path().join("state")),
+        )
+        .expect("cleanup");
         assert_eq!(found, 0, "non-kernel directories are not candidates");
         assert!(foreign.exists());
     }

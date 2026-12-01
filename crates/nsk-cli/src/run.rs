@@ -29,15 +29,18 @@ pub fn exit_code_for(status: SandboxStatus) -> i32 {
 }
 
 /// Build the runtime for a chosen provider.
+///
+/// `registry` enables the cross-process run registry (so other processes can
+/// see and cancel the run); `None` keeps the single-process kernel.
 pub async fn build_runtime(
     provider: Arc<dyn SandboxProvider>,
+    registry: Option<nsk_runtime::RunRegistry>,
 ) -> Result<Arc<dyn SandboxRuntime>, SandboxError> {
-    Ok(Arc::new(
-        SandboxRuntimeBuilder::new()
-            .with_provider(provider)
-            .build()
-            .await?,
-    ))
+    let mut builder = SandboxRuntimeBuilder::new().with_provider(provider);
+    if let Some(registry) = registry {
+        builder = builder.with_run_registry(registry);
+    }
+    Ok(Arc::new(builder.build().await?))
 }
 
 /// Build a spec from CLI options.
@@ -193,23 +196,29 @@ pub fn relax_unsupported_domains(
 }
 
 /// Run a program inside the sandbox; returns the CLI exit code.
+///
+/// Uses `create` + `start` + `wait` (instead of `execute`) for one reason:
+/// the sandbox id is known before the program starts, so it can be announced
+/// (and cancelled from another terminal via `nsk cancel`), and Ctrl-C can
+/// request a *cancellation* instead of dropping the future and leaving the
+/// child tree running.
 pub async fn run(
     runtime: Arc<dyn SandboxRuntime>,
     spec: SandboxSpec,
     json: bool,
 ) -> Result<i32, SandboxError> {
-    // SIGINT → sandbox cancel.
-    let cancel_task = tokio::spawn(async move {
-        if tokio::signal::ctrl_c().await.is_ok() {
-            eprintln!("[nsk] SIGINT received — cancelling sandbox");
-        }
-    });
+    let id = runtime.create(spec).await?;
+    eprintln!("[nsk] sandbox {id} created — cancel with `nsk cancel {id}`");
+    runtime.start(id).await?;
+
     let result = tokio::select! {
-        r = runtime.execute(spec) => r,
-        _ = cancel_task => {
-            return Ok(130);
+        r = runtime.wait(id) => r?,
+        _ = tokio::signal::ctrl_c() => {
+            eprintln!("[nsk] SIGINT received — cancelling sandbox {id}");
+            runtime.cancel(id).await?;
+            runtime.wait(id).await?
         }
-    }?;
+    };
 
     if json {
         println!(
@@ -292,7 +301,7 @@ mod tests {
         )
         .unwrap();
         relax_isolation(&mut spec);
-        let runtime = build_runtime(provider).await.unwrap();
+        let runtime = build_runtime(provider, None).await.unwrap();
         let code = run(runtime, spec, false).await.unwrap();
         assert_eq!(code, 0);
     }
@@ -331,6 +340,7 @@ mod tests {
                 process_watchdog: u,
                 process_tree_kill: a,
                 disk_quota: u,
+                disk_watchdog: a,
             },
             security: SecurityCapabilities {
                 seccomp: u,

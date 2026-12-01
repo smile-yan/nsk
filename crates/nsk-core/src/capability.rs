@@ -145,8 +145,15 @@ pub struct ResourceCapabilities {
     pub process_watchdog: CapabilityStatus,
     /// Reliable whole-process-tree termination.
     pub process_tree_kill: CapabilityStatus,
-    /// Hard disk quota for the workspace (not just scanning).
+    /// Hard disk quota for the workspace (kernel/filesystem accounting that
+    /// refuses writes at the limit).
     pub disk_quota: CapabilityStatus,
+    /// Reactive disk enforcement: the runtime samples workspace usage and
+    /// kills the tree on exceed (has an overshoot window by design, and the
+    /// mechanism is provider-independent — it walks the workspace path like
+    /// any other host directory).
+    #[serde(default)]
+    pub disk_watchdog: CapabilityStatus,
 }
 
 /// cgroup controller availability (§10.7).
@@ -228,6 +235,7 @@ impl ResourceCapabilities {
             process_watchdog: CapabilityStatus::Unsupported,
             process_tree_kill: CapabilityStatus::Unknown,
             disk_quota: CapabilityStatus::Unsupported,
+            disk_watchdog: CapabilityStatus::Unsupported,
         }
     }
 }

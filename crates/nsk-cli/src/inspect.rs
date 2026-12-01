@@ -1,12 +1,16 @@
-//! `inspect` subcommand: parse a stored run result (JSON) and report.
+//! `inspect` subcommand.
 //!
-//! The phase-1 CLI is a single-shot process; the sandbox registry lives
-//! inside one process. `inspect` therefore reads a result document produced
-//! by `run --json > result.json` and renders it (incl. diagnostics).
+//! Two sources are supported:
+//!
+//! * a stored result document (`run --json > result.json`) — the phase-1
+//!   behaviour, unchanged;
+//! * a live registry record (`--id <sandbox-id>`), which works while the run
+//!   is still executing in *another* process.
 
 use std::path::PathBuf;
 
 use nsk_core::result::SandboxResult;
+use nsk_runtime::run_registry::{RunRegistry, now_ms};
 
 /// Load a result from a JSON file.
 pub fn load_result(path: &PathBuf) -> Result<SandboxResult, String> {
@@ -21,6 +25,34 @@ pub fn inspect(path: &PathBuf) -> Result<i32, String> {
     let result = load_result(path)?;
     crate::report::print_result_summary(&result);
     Ok(crate::run::exit_code_for(result.status))
+}
+
+/// Render a sandbox from the run registry (live or finished).
+pub fn inspect_record(registry: &RunRegistry, target: &str, json: bool) -> Result<i32, String> {
+    let id = crate::control::resolve_id(registry, target)?;
+    let record = registry
+        .load(&id)
+        .map_err(|e| format!("cannot read run record {id}: {e}"))?
+        .ok_or_else(|| {
+            format!(
+                "sandbox {id} is not tracked in {}",
+                registry.dir().display()
+            )
+        })?;
+    let liveness = record.liveness(now_ms());
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&record).unwrap_or_default()
+        );
+    } else {
+        crate::control::print_record(&record, liveness);
+    }
+    Ok(match record.status {
+        Some(status) => crate::run::exit_code_for(status),
+        // Still running: "not decided yet" rather than a failure code.
+        None => 0,
+    })
 }
 
 #[cfg(test)]

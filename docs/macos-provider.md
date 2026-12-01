@@ -14,7 +14,9 @@
 | 进程树终止 | ✅ Available | 进程组 SIGTERM→SIGKILL |
 | process/ipc/uts 隔离 | ❌ Unsupported | 无机制（策略请求即拒绝） |
 | RLIMIT_AS / RLIMIT_NPROC | ❌ Unsupported | 实测 AS 返回 EINVAL；NPROC 是 per-user 语义 |
-| seccomp / 权限丢弃 / 磁盘配额 | ❌ Unsupported | 无机制 |
+| seccomp / 权限丢弃 | ❌ Unsupported | 无机制 |
+| 磁盘配额（硬） | ❌ Unsupported | APFS 配额是卷粒度（`diskutil apfs -quota`，需 root + 独立卷），Seatbelt 无容量规则；见 [disk-quota-evaluation.md](disk-quota-evaluation.md) |
+| 磁盘用量（reactive） | ⚠️ Available | 运行时工作目录看门狗（扫描 + 整树终止，`disk_limit_hits` → DiskLimitExceeded） |
 
 > 凭据库读拒绝是**附加硬化**，不属于 §9.3 的六态能力模型（
 > `PlatformCapabilities` 无对应字段）；它的结论只体现在

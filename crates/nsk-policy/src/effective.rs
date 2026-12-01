@@ -726,14 +726,38 @@ fn match_limits(
         detail: None,
     });
 
-    // Disk — advisory without a real quota mechanism.
-    out.push(AppliedLimit {
-        kind: LimitKind::Disk,
-        requested: format_bytes(limits.max_disk_bytes),
-        effective: None,
-        status: CapabilityStatus::Unsupported,
-        mechanism: None,
-        detail: Some("phase 1: advisory only (workspace scan); no hard directory quota".into()),
+    // Disk — no filesystem-level quota exists without privileged accounting
+    // (project quotas / NTFS per-user quotas / APFS volume quotas, see
+    // docs/disk-quota-evaluation.md), so the limit degrades to the runtime's
+    // workspace usage watchdog: reactive, with an overshoot window.
+    out.push(if res.disk_watchdog.is_available() {
+        limitations.push(Diagnostic::warning(
+            codes::RESOURCE_LIMIT_DEGRADED,
+            "disk limit degraded to workspace usage watchdog (reactive; overshoot possible)",
+        ));
+        AppliedLimit {
+            kind: LimitKind::Disk,
+            requested: format_bytes(limits.max_disk_bytes),
+            effective: Some(format_bytes(limits.max_disk_bytes)),
+            status: CapabilityStatus::Available,
+            mechanism: Some("workspace usage watchdog (scan + tree kill; reactive)".into()),
+            detail: Some(
+                "no kernel-level directory quota on this platform; workspace size is sampled and the tree is killed on exceed (overshoot possible)"
+                    .into(),
+            ),
+        }
+    } else {
+        AppliedLimit {
+            kind: LimitKind::Disk,
+            requested: format_bytes(limits.max_disk_bytes),
+            effective: None,
+            status: CapabilityStatus::Unsupported,
+            mechanism: None,
+            detail: Some(
+                "advisory only (workspace scan reported in usage); no quota and no watchdog"
+                    .into(),
+            ),
+        }
     });
 
     // Output — supervisor-enforced, always available.
@@ -800,6 +824,7 @@ mod tests {
                 process_watchdog: CapabilityStatus::Unsupported,
                 process_tree_kill: a,
                 disk_quota: CapabilityStatus::Unsupported,
+                disk_watchdog: a,
             },
             security: SecurityCapabilities {
                 seccomp: a,
@@ -849,7 +874,20 @@ mod tests {
             .expect("memory limit");
         assert_eq!(mem.status, CapabilityStatus::Available);
         assert_eq!(mem.mechanism.as_deref(), Some("cgroup v2 memory.max"));
-        assert!(eff.limitations.is_empty());
+        // The only remaining limitation is the disk degrade: no platform in
+        // scope has a hard per-directory quota (docs/disk-quota-evaluation.md).
+        assert!(
+            eff.limitations.iter().all(|d| d.severity
+                == nsk_core::diagnostic::DiagnosticSeverity::Warning
+                && d.code == codes::RESOURCE_LIMIT_DEGRADED),
+            "{:?}",
+            eff.limitations
+        );
+        assert!(
+            eff.limitations.iter().any(|d| d.message.contains("disk")),
+            "{:?}",
+            eff.limitations
+        );
     }
 
     #[test]
@@ -949,7 +987,7 @@ mod tests {
     }
 
     #[test]
-    fn disk_limit_is_advisory() {
+    fn disk_limit_uses_the_watchdog_rung() {
         let eff = resolve(&spec(SandboxPolicy::minimal()), &full_caps()).expect("resolve");
         let disk = eff
             .applied
@@ -957,6 +995,30 @@ mod tests {
             .iter()
             .find(|l| l.kind == LimitKind::Disk)
             .expect("disk limit");
+        // No hard quota exists, but the runtime watchdog is a real
+        // (reactive) mechanism — reported as available with its mechanism.
+        assert_eq!(disk.status, CapabilityStatus::Available);
+        assert_eq!(disk.effective.as_deref(), Some("64.0 MiB"));
+        assert!(disk.mechanism.as_deref().unwrap().contains("watchdog"));
+        assert!(
+            eff.limitations
+                .iter()
+                .any(|d| d.code == codes::RESOURCE_LIMIT_DEGRADED && d.message.contains("disk"))
+        );
+    }
+
+    #[test]
+    fn disk_limit_is_advisory_without_watchdog() {
+        let mut caps = full_caps();
+        caps.resources.disk_watchdog = CapabilityStatus::Unsupported;
+        let eff = resolve(&spec(SandboxPolicy::minimal()), &caps).expect("resolve");
+        let disk = eff
+            .applied
+            .resources
+            .iter()
+            .find(|l| l.kind == LimitKind::Disk)
+            .expect("disk limit");
+        // Never claim enforcement that does not exist.
         assert_eq!(disk.status, CapabilityStatus::Unsupported);
         assert!(disk.detail.as_deref().unwrap().contains("advisory"));
     }

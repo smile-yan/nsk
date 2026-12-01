@@ -18,6 +18,7 @@ pub struct UsageAccountant {
     disk_usage: Option<u64>,
     oom_events: u64,
     pids_limit_hits: u64,
+    disk_limit_hits: u64,
 }
 
 impl UsageAccountant {
@@ -57,6 +58,9 @@ impl UsageAccountant {
         if let Some(hits) = usage.pids_limit_hits {
             self.pids_limit_hits = self.pids_limit_hits.max(hits);
         }
+        if let Some(hits) = usage.disk_limit_hits {
+            self.disk_limit_hits = self.disk_limit_hits.max(hits);
+        }
     }
 
     /// Current aggregated view.
@@ -77,6 +81,11 @@ impl UsageAccountant {
             },
             pids_limit_hits: if self.pids_limit_hits > 0 {
                 Some(self.pids_limit_hits)
+            } else {
+                None
+            },
+            disk_limit_hits: if self.disk_limit_hits > 0 {
+                Some(self.disk_limit_hits)
             } else {
                 None
             },
@@ -119,6 +128,7 @@ mod tests {
             disk_usage_bytes: None,
             oom_events: None,
             pids_limit_hits: None,
+            disk_limit_hits: None,
         }
     }
 

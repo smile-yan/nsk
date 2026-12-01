@@ -50,6 +50,10 @@ pub struct SandboxEntry {
     pub cleanup_done: AtomicBool,
     /// Last observed usage (for inspect).
     pub last_usage: Mutex<Option<ResourceUsage>>,
+    /// Disk watchdog evidence, set when the watchdog is armed at start.
+    pub disk_evidence: Mutex<Option<Arc<crate::disk_watchdog::DiskEvidence>>>,
+    /// Run-registry publication handle (set when a registry is configured).
+    pub tracker: Mutex<Option<Arc<crate::tracker::RunTracker>>>,
 }
 
 impl SandboxEntry {
@@ -71,6 +75,8 @@ impl SandboxEntry {
             diagnostics: Mutex::new(Vec::new()),
             cleanup_done: AtomicBool::new(false),
             last_usage: Mutex::new(None),
+            disk_evidence: Mutex::new(None),
+            tracker: Mutex::new(None),
         }
     }
 

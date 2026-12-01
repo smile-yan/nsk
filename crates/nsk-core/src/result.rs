@@ -103,6 +103,11 @@ pub struct ResourceUsage {
     pub oom_events: Option<u64>,
     /// Confirmed PID-limit hits (cgroup pids.events `max` counter).
     pub pids_limit_hits: Option<u64>,
+    /// Confirmed disk-limit hits: the workspace usage watchdog observed the
+    /// workspace above `max_disk_bytes` and killed the tree (§7.4 — the
+    /// counter is the evidence, the kill alone never proves the cause).
+    #[serde(default)]
+    pub disk_limit_hits: Option<u64>,
 }
 
 impl ResourceUsage {

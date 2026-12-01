@@ -15,6 +15,8 @@ Windows 没有 namespace / cgroups / POSIX rlimits，按 §11 要求独立设计
 | privilege_dropping | ✅ Available | CreateProcessAsUserW + DISABLE_MAX_PRIVILEGE 受限令牌 + 自管管道；探针经真实受限 spawn 功能验证（§11.4）。容器沙盒改用低权容器令牌（本身就是 lowbox/低完整性令牌），两者不叠加 |
 | AppContainer | ✅ Available | profile 创建 + SECURITY_CAPABILITIES 容器 spawn + §11.5 真实安全验证；能力报告按域独立声明，`prepare`/`spawn`/`cleanup` 已接线 |
 | no_new_privileges / seccomp | ❌ Unsupported | 无对应机制 |
+| 磁盘配额（硬） | ❌ Unsupported | NTFS 配额是「卷 + 用户」粒度（`fsutil quota`，需管理员），Job Object 无磁盘维度；见 [disk-quota-evaluation.md](disk-quota-evaluation.md) |
+| 磁盘用量（reactive） | ⚠️ Available | 运行时工作目录看门狗（扫描 + 整树终止，`disk_limit_hits` → DiskLimitExceeded） |
 
 ## 机制细节
 

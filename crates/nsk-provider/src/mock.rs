@@ -169,6 +169,9 @@ impl SandboxProvider for MockProvider {
                 },
                 process_tree_kill: CapabilityStatus::Available,
                 disk_quota: CapabilityStatus::Unsupported,
+                // Runtime-level workspace scan + kill (see disk-quota
+                // evaluation); available with the mock as with real providers.
+                disk_watchdog: CapabilityStatus::Available,
             },
             security: SecurityCapabilities {
                 seccomp: CapabilityStatus::Unsupported,

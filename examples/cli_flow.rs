@@ -55,7 +55,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
 
-    let runtime = build_runtime(provider).await?;
+    // `None` = single-process kernel: nothing is published to the run
+    // registry. Pass `Some(RunRegistry::new_default()?)` (what `nsk run`
+    // does) to make the sandbox visible to `nsk ps` / `nsk cancel`.
+    let runtime = build_runtime(provider, None).await?;
     let result = runtime.execute(spec).await?;
     println!(
         "→ process exit code that `nsk run` would return: {} ({:?})\n",

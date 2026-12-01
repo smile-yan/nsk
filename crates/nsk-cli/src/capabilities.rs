@@ -62,6 +62,7 @@ pub fn flatten(caps: &PlatformCapabilities) -> Vec<CapabilityRow> {
         ("resources.process_watchdog", res.process_watchdog),
         ("resources.process_tree_kill", res.process_tree_kill),
         ("resources.disk_quota", res.disk_quota),
+        ("resources.disk_watchdog", res.disk_watchdog),
     ] {
         rows.push(CapabilityRow {
             name: name.into(),

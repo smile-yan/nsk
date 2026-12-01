@@ -38,7 +38,7 @@ SandboxSpec
 | memory（无 cgroup） | 降级到 rlimit AS + 警告 |
 | cpu_quota（无 cgroup cpu 控制器） | 记录 Unsupported + 警告（不阻断） |
 | max_processes（无 pids 控制器） | 降级到 rlimit NPROC（Linux 上按用户语义，诊断明示） |
-| disk | 咨询性，记录 Unsupported |
+| disk | 降级到工作目录看门狗（反应式，`NSK4001` + 机制名）；无看门狗时退回咨询性记录（Unsupported） |
 
 ## EffectivePolicy（§6.4）
 

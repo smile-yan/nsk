@@ -14,15 +14,21 @@
 
 pub mod cancellation;
 pub mod cleanup;
+pub mod disk_watchdog;
 pub mod lifecycle;
 pub mod manager;
 pub mod provider_factory;
 pub mod registry;
+pub mod run_registry;
 pub mod runtime;
+pub mod tracker;
 
 pub use cancellation::CancellationHub;
 pub use cleanup::CleanupManager;
 pub use manager::SandboxManager;
 pub use provider_factory::{create_default_provider, create_mock_provider, provider_for_platform};
 pub use registry::{SandboxEntry, SandboxInfo, SandboxRegistry};
+pub use run_registry::{
+    RegistryError, RunLiveness, RunRecord, RunRegistry, RunView, default_state_dir,
+};
 pub use runtime::{Runtime, SandboxRuntime, SandboxRuntimeBuilder};

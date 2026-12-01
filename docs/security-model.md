@@ -69,12 +69,13 @@ NSK 的目标是限制**执行不受信任程序**的影响范围。防御对象
 | SIGXFSZ | **DiskLimitExceeded（确定，rlimit 语义）** |
 | SIGKILL + 无 cgroup 证据 | **NonZeroExit + 诊断（绝不臆断 OOM）** |
 | pids.events max > 0 | **ProcessLimitExceeded（确定）** |
+| 看门狗计数 `disk_limit_hits > 0` | **DiskLimitExceeded（确定，工作目录用量证据）** |
 
 ## 已知边界（诚实声明）
 
 1. **Mock Provider 没有任何隔离**——仅用于测试/开发，策略引擎默认拒绝它执行任何要求隔离的策略；CLI 中必须显式 `--provider mock --no-isolation` 并打印警告。
 2. **Linux seccomp 允许列表为实验性**（§10.8），默认关闭；默认动作 EPERM，遗漏只影响兼容性不影响安全性（安全面由允许列表决定）。验证状态：aarch64 运行时验证通过（2026-11-30，Docker + `seccomp_linux` 测试），x86_64 由 Linux CI 持续验证；其余环境需按 §10.8 验证后才可启用。
-3. **磁盘限额为咨询性**（扫描），无硬配额（cgroups 无目录配额机制）；诊断 `NSK4000` 明示。
+3. **磁盘限额无硬配额**：cgroup v2 `io` 只做带宽、NTFS 配额是「卷 + 用户」、APFS 配额是「卷」，都不满足「非特权 + 目录粒度 + 写入即拒」（评估见 [disk-quota-evaluation.md](disk-quota-evaluation.md)）。因此 `disk_quota` 如实报 `Unsupported`，执行侧降级为**运行时工作目录看门狗**（`disk_watchdog`）：反应式，超调上界 ≈ 采样间隔 × 写入速率；超限击杀由 `disk_limit_hits` 证据判定，诊断 `NSK4300` 记录实际用量与限额。单文件维度仍由 `RLIMIT_FSIZE` → `SIGXFSZ` 确定性拦截。
 4. **cgroup attach 存在竞态窗口**：spawn 后写 `cgroup.procs`，极短窗口内子进程 fork 的行为可能发生在 attach 前；缓解：bwrap 立即 unshare（新 cgroup 由父 cgroup 策略约束）+ fail-closed attach 失败即杀。
 5. **TOCTOU**：路径校验与实际挂载之间存在理论窗口；Linux Provider 通过 mount namespace 内的挂载语义缓解（sandbox 内部视角的 root 由 bwrap 构建）。
 

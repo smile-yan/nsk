@@ -83,9 +83,9 @@ Running → Collecting → Cleaning → Completed
 | `nsk-provider-linux` | bubblewrap + namespaces + cgroups v2 + seccomp（参考实现，§10） |
 | `nsk-provider-macos` | Seatbelt PoC：sandbox-exec 拒绝式 profile + 看门狗（§12） |
 | `nsk-provider-windows` | Job Objects MVP：无逃逸窗口作业分配 + 硬限 + 整树终止（§11） |
-| `nsk-runtime` | SandboxRuntime API、注册表、生命周期驱动、CleanupManager、事件流 |
+| `nsk-runtime` | SandboxRuntime API、进程内注册表、生命周期驱动、CleanupManager、事件流、跨进程运行注册表（`run_registry`/`tracker`，见 [run-registry.md](run-registry.md)）、磁盘用量看门狗（[disk-quota-evaluation.md](disk-quota-evaluation.md)） |
 | `nsk-scheduler` | FIFO 队列、全局并发预算、任务取消 |
-| `nsk-cli` | doctor / capabilities / run / inspect / cleanup |
+| `nsk-cli` | doctor / capabilities / run / ps / cancel / inspect / cleanup |
 
 `nsk-examples`（workspace 成员 [examples/](../examples/)）不在内核分层内：
 可运行、随 CI 编译检查的使用示例集，只依赖内核公共 API 与 CLI 库。
@@ -97,4 +97,6 @@ Running → Collecting → Cleaning → Completed
 1. **Supervisor 层（跨平台）**：wall-time 定时器、输出限额（有界缓冲 + 触发终止）、rlimit（NOFILE/FSIZE/CPU/AS）、进程组 SIGTERM→SIGKILL 升级、退出后进程组清扫。
 2. **Provider 层（平台）**：Linux 上为 cgroups v2（memory.max / cpu.max / pids.max / cgroup.kill）+ namespaces + seccomp；macOS 上为 Seatbelt 拒绝式 profile + supervisor 看门狗（反应式）；Windows 上为 Job Objects（内存/进程数/CPU rate 硬限 + TerminateJobObject）与 AppContainer（文件系统/网络隔离）。
 
-监控永远不能替代强制（§7.4）；cgroup 事件（memory.events 的 oom_kill、pids.events 的 max）是状态判定的**确定性证据**，而退出码本身永远不能单独证明 OOM。
+3. **Runtime 层（跨平台）**：磁盘用量看门狗——工作目录用量按扫描耗时自适应采样（200 ms–2 s，接近限额时收紧到 500 ms 上限），超限整树终止并计数；因为没有可用的目录级硬配额（[disk-quota-evaluation.md](disk-quota-evaluation.md)），该档如实标注为反应式（`NSK4001`）。
+
+监控永远不能替代强制（§7.4）；cgroup 事件（memory.events 的 oom_kill、pids.events 的 max）与看门狗计数（`disk_limit_hits`）是状态判定的**确定性证据**，而退出码本身永远不能单独证明 OOM 或磁盘超限。

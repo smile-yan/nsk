@@ -603,6 +603,10 @@ pub async fn probe() -> MacOSProbeReport {
             process_watchdog: CapabilityStatus::Available,
             process_tree_kill: CapabilityStatus::Available,
             disk_quota: CapabilityStatus::Unsupported,
+            // The disk watchdog lives in the runtime (it walks the workspace
+            // path), so it is available on every provider that runs against a
+            // host directory.
+            disk_watchdog: CapabilityStatus::Available,
         },
         security: SecurityCapabilities {
             seccomp: CapabilityStatus::Unsupported,

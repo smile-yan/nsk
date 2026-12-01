@@ -93,6 +93,7 @@ pub mod codes {
     pub const OOM_SUSPECTED: &str = "NSK4100";
     pub const OOM_CONFIRMED: &str = "NSK4101";
     pub const PIDS_LIMIT_HIT: &str = "NSK4200";
+    pub const DISK_LIMIT_HIT: &str = "NSK4300";
 
     // 5xxx — process & execution
     pub const SPAWN_FAILED: &str = "NSK5000";
