@@ -104,6 +104,10 @@ pub struct MacOSProbeReport {
     pub launcher: LauncherProbe,
     /// Verdict for the in-process `sandbox_init` fallback.
     pub inline: CapabilityStatus,
+    /// Verdict for the credential read denial (a `deny` rule emitted after
+    /// the global read allow). `Available` = a deny-then-read pair was
+    /// functionally refused on this host.
+    pub read_deny: CapabilityStatus,
     /// Why the inline verdict is not `Available` (probe error text).
     pub inline_detail: Option<String>,
 }
@@ -346,6 +350,88 @@ async fn verify_inline(scratch: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Verify that a `deny file-read*` rule emitted **after** a global
+/// `file-read*` allow actually wins (last-match-wins), which is what the
+/// credential deny-list relies on.
+///
+/// Positive/negative pair so the test cannot pass vacuously: the file must be
+/// readable *without* the deny rule and refused *with* it.
+async fn verify_read_deny(scratch: &Path) -> Result<(), String> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    // A per-call suffix: two providers in one process may probe concurrently.
+    let dir = scratch.join(format!(
+        "nsk-read-deny-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let secret = dir.join("secret");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+    std::fs::write(&secret, b"nsk-probe-secret").map_err(|e| format!("write secret: {e}"))?;
+    let secret_str = secret.to_string_lossy().to_string();
+
+    let launcher = match find_sandbox_exec() {
+        Some(p) => p,
+        None => {
+            let _ = std::fs::remove_dir_all(&dir);
+            return Err("sandbox-exec not found".into());
+        }
+    };
+    let profile = |deny: bool| {
+        let mut p = String::from(
+            "(version 1)(allow file-read*)(allow process-exec*)(allow process-fork)(allow sysctl-read)(deny network*)",
+        );
+        if deny {
+            p.push_str(&format!(
+                "(deny file-read* (subpath \"{}\"))",
+                dir.display()
+            ));
+        }
+        p
+    };
+
+    // Positive control: the file is readable without the deny rule.
+    let readable = run_probe_command(
+        &[
+            launcher.to_string_lossy().as_ref(),
+            "-p",
+            &profile(false),
+            "/bin/cat",
+            &secret_str,
+        ],
+        scratch,
+    )
+    .await;
+    // Negative: the deny rule must refuse it.
+    let refused = run_probe_command(
+        &[
+            launcher.to_string_lossy().as_ref(),
+            "-p",
+            &profile(true),
+            "/bin/cat",
+            &secret_str,
+        ],
+        scratch,
+    )
+    .await;
+    let _ = std::fs::remove_dir_all(&dir);
+
+    match (readable, refused) {
+        (Ok(true), Ok(false)) => Ok(()),
+        (Ok(false), _) => Err(
+            "positive control failed: the probe file was not readable even \
+                               without the deny rule"
+                .into(),
+        ),
+        (Ok(true), Ok(true)) => Err(
+            "`deny file-read*` after a global read allow did NOT refuse \
+                                     the read — credential denial would be a no-op"
+                .into(),
+        ),
+        (Err(e), _) | (_, Err(e)) => Err(e),
+    }
+}
+
 /// Full probe: baseline + both application paths + the capability table.
 pub async fn probe() -> MacOSProbeReport {
     let mut diagnostics = Vec::new();
@@ -427,6 +513,30 @@ pub async fn probe() -> MacOSProbeReport {
                 format!("in-process Seatbelt fallback not verified on this host: {e}"),
             ));
             (CapabilityStatus::Failed, Some(e))
+        }
+    };
+
+    // 4) Credential read denial: a `deny file-read*` rule must win over the
+    //    global read allow, otherwise the hardening is a no-op and must be
+    //    reported as such.
+    let read_deny = match verify_read_deny(&scratch).await {
+        Ok(()) => {
+            diagnostics.push(Diagnostic::info(
+                codes::CAPABILITY_VERIFIED,
+                "credential read denial verified functional (deny after a global file-read* \
+                 allow refuses the read)",
+            ));
+            CapabilityStatus::Available
+        }
+        Err(e) => {
+            diagnostics.push(Diagnostic::warning(
+                codes::CAPABILITY_DEGRADED,
+                format!(
+                    "credential read denial unverified: {e} — sandboxed processes may be able to \
+                     read host credential stores (~/.ssh, ~/Library/Keychains)"
+                ),
+            ));
+            CapabilityStatus::Failed
         }
     };
 
@@ -513,6 +623,7 @@ pub async fn probe() -> MacOSProbeReport {
         baseline,
         launcher,
         inline,
+        read_deny,
         inline_detail,
     }
 }

@@ -422,3 +422,88 @@ async fn strict_profile_is_refused_on_macos() {
         nsk_core::error::SandboxError::CapabilityInsufficient { .. }
     ));
 }
+
+/// Credential read denial: a subtree denied in the profile must be
+/// unreadable from inside the sandbox, and readable again when the denial is
+/// disabled. The pair matters — a refusal alone could also come from a broken
+/// command, a missing file or an unrelated permission error.
+#[tokio::test]
+async fn host_credential_paths_are_not_readable() {
+    if !cfg!(target_os = "macos") {
+        eprintln!("skipping: not a macOS host");
+        return;
+    }
+    let dir = match tempfile::tempdir() {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("skipping: cannot create a temp dir ({e})");
+            return;
+        }
+    };
+    let secret = dir.path().join("id_test_key");
+    std::fs::write(&secret, b"nsk-credential-must-not-leak\n").expect("write secret");
+    let secret_str = secret.display().to_string();
+
+    let denying = MacOSProvider::with_config(MacOSProviderConfig {
+        extra_read_deny_paths: vec![dir.path().to_path_buf()],
+        ..MacOSProviderConfig::default()
+    });
+    let report = denying.probe_report().await.unwrap();
+    if !report
+        .capabilities
+        .isolation
+        .filesystem_isolation
+        .is_available()
+    {
+        eprintln!("skipping: no functional Seatbelt mechanism on this host");
+        return;
+    }
+    let rt: Arc<dyn SandboxRuntime> = Arc::new(
+        SandboxRuntimeBuilder::new()
+            .with_provider(Arc::new(denying))
+            .build()
+            .await
+            .unwrap(),
+    );
+    let denied = rt
+        .execute(spec(CommandSpec::new("/bin/cat").arg(&secret_str)))
+        .await
+        .unwrap();
+    let combined = format!(
+        "{}{}",
+        denied.output.stdout.text(),
+        denied.output.stderr.text()
+    );
+    assert_ne!(denied.status, SandboxStatus::Success, "{combined}");
+    assert!(
+        !combined.contains("nsk-credential-must-not-leak"),
+        "the credential file leaked into the sandbox: {combined}"
+    );
+    assert!(
+        combined.contains("Operation not permitted") || combined.contains("Permission denied"),
+        "the refusal must come from the sandbox: {combined}"
+    );
+
+    // Control: without the denial the very same read succeeds, so the refusal
+    // above is attributable to the profile.
+    let allowing = MacOSProvider::with_config(MacOSProviderConfig {
+        deny_host_credentials: false,
+        ..MacOSProviderConfig::default()
+    });
+    let rt: Arc<dyn SandboxRuntime> = Arc::new(
+        SandboxRuntimeBuilder::new()
+            .with_provider(Arc::new(allowing))
+            .build()
+            .await
+            .unwrap(),
+    );
+    let allowed = rt
+        .execute(spec(CommandSpec::new("/bin/cat").arg(&secret_str)))
+        .await
+        .unwrap();
+    assert_eq!(allowed.status, SandboxStatus::Success);
+    assert_eq!(
+        allowed.output.stdout.text(),
+        "nsk-credential-must-not-leak\n"
+    );
+}

@@ -43,6 +43,7 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
 pub mod probe;
+pub mod read_deny;
 pub mod seatbelt;
 
 /// Watchdog machinery (lives in the supervisor — §7.2/§8 — and is shared
@@ -85,6 +86,15 @@ pub struct MacOSProviderConfig {
     /// even when `sandbox-exec` verifies. Operational escape hatch, and the
     /// only way to exercise the fallback on a host where the CLI still works.
     pub prefer_inline_fallback: bool,
+    /// Deny reads of the invoking user's credential stores inside the
+    /// sandbox (`~/.ssh`, `~/.aws`, `~/Library/Keychains`, …). On by default:
+    /// Seatbelt must allow global reads for dyld/frameworks, so without this
+    /// a sandboxed process can read the caller's keys. This is *not*
+    /// `filesystem.deny_host_paths` (still refused on macOS) — see
+    /// `docs/macos-read-path-evaluation.md`.
+    pub deny_host_credentials: bool,
+    /// Additional subtrees to deny reading (appended to the built-in list).
+    pub extra_read_deny_paths: Vec<PathBuf>,
 }
 
 impl Default for MacOSProviderConfig {
@@ -95,6 +105,8 @@ impl Default for MacOSProviderConfig {
             watchdog: WatchdogConfig::default(),
             tmpdir_in_workspace: true,
             prefer_inline_fallback: false,
+            deny_host_credentials: true,
+            extra_read_deny_paths: Vec::new(),
         }
     }
 }
@@ -130,6 +142,14 @@ impl ProviderResources for MacOSResources {
         let usage = Ok(ResourceUsage::default());
         usage
     }
+}
+
+/// What `prepare` derives from the policy before anything is spawned:
+/// the execution plan plus what the profile actually restricts.
+#[derive(Debug)]
+struct PlannedSandbox {
+    plan: ExecutionPlan,
+    read_deny: read_deny::ReadDeny,
 }
 
 /// The phase-16 macOS isolation provider (Seatbelt PoC).
@@ -222,7 +242,7 @@ impl MacOSProvider {
         ctx: &PrepareContext,
         path: SeatbeltPath,
         launcher: Option<&Path>,
-    ) -> Result<ExecutionPlan, SandboxError> {
+    ) -> Result<PlannedSandbox, SandboxError> {
         let spec = &ctx.spec;
         let policy = &ctx.policy;
 
@@ -255,10 +275,25 @@ impl MacOSProvider {
             writable.push(canonicalize_or(p, "workspace.writable_paths entry")?);
         }
 
-        let profile = seatbelt::build_profile(&workspace_root, &writable, policy.requested.network);
+        // Credential read denial: never covers the workspace or a writable
+        // path (that would break every run); drops are reported.
+        let read_deny = read_deny::resolve(
+            self.config.deny_host_credentials,
+            read_deny::home_dir().as_deref(),
+            &self.config.extra_read_deny_paths,
+            &workspace_root,
+            &writable,
+        );
+        let profile = seatbelt::build_profile(
+            &workspace_root,
+            &writable,
+            &read_deny.paths,
+            policy.requested.network,
+        );
         debug!(
             sandbox = %ctx.id,
             writes = ?profile.write_allowlist,
+            reads_denied = ?profile.read_denylist,
             network = ?policy.requested.network,
             "seatbelt profile generated"
         );
@@ -335,14 +370,17 @@ impl MacOSProvider {
             rlimits.push(RlimitSpec::CpuTime(cpu_time.as_secs().max(1)));
         }
 
-        Ok(ExecutionPlan {
-            argv,
-            cwd: Some(cwd_host),
-            env,
-            stdin: spec.command.stdin.clone(),
-            process_group: true,
-            rlimits,
-            inline_sandbox,
+        Ok(PlannedSandbox {
+            plan: ExecutionPlan {
+                argv,
+                cwd: Some(cwd_host),
+                env,
+                stdin: spec.command.stdin.clone(),
+                process_group: true,
+                rlimits,
+                inline_sandbox,
+            },
+            read_deny,
         })
     }
 
@@ -433,7 +471,8 @@ impl SandboxProvider for MacOSProvider {
             SeatbeltPath::Cli => Some(self.launcher()?),
             SeatbeltPath::Inline => None,
         };
-        let plan = self.build_execution_plan(&ctx, path, launcher.as_deref())?;
+        let PlannedSandbox { plan, read_deny } =
+            self.build_execution_plan(&ctx, path, launcher.as_deref())?;
 
         // Record what the applied policy actually relies on (§6.4).
         if !ctx.policy.requested.isolation.isolate_filesystem {
@@ -462,6 +501,32 @@ impl SandboxProvider for MacOSProvider {
                 ));
             }
         }
+        // Credential read denial: report what is denied, what was dropped,
+        // and whether the mechanism verified on this host (§2.4: a
+        // hardening that cannot be honoured is stated, never implied).
+        if !read_deny.paths.is_empty() {
+            diagnostics.push(Diagnostic::info(
+                codes::CAPABILITY_VERIFIED,
+                format!(
+                    "reads of {} credential store(s) are denied inside the sandbox (global file \
+                     reads remain allowed for dyld/frameworks; this is narrower than \
+                     filesystem.deny_host_paths)",
+                    read_deny.paths.len()
+                ),
+            ));
+        }
+        for note in &read_deny.notes {
+            diagnostics.push(Diagnostic::warning(codes::ISOLATION_DEGRADED, note.clone()));
+        }
+        if !read_deny.paths.is_empty() && !report.read_deny.is_available() {
+            diagnostics.push(Diagnostic::warning(
+                codes::CAPABILITY_DEGRADED,
+                "the credential read denial could not be verified on this host; the profile still \
+                 requests it, but treat host credential reads as possible"
+                    .to_string(),
+            ));
+        }
+
         if path == SeatbeltPath::Inline {
             // §6 L1: replacing the carrier must be loud — the isolation is
             // real (same SBPL, same kernel MACF), but it rides an
@@ -539,7 +604,9 @@ impl SandboxProvider for MacOSProvider {
                 let limits = Self::watchdog_limits(&ctx.policy);
                 if limits.is_armed() {
                     debug!(sandbox = %prepared.id, ?limits, "arming watchdogs");
-                    spawn_watchdog(
+                    // The watchdog runs on its own thread and exits with the
+                    // process (or after its own kill); nothing to store.
+                    let _ = spawn_watchdog(
                         process.pid(),
                         process.clone(),
                         limits,

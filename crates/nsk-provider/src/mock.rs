@@ -104,7 +104,7 @@ fn arm_watchdogs(
         max_processes: processes,
     };
     if limits.is_armed() {
-        spawn_watchdog(
+        let _ = spawn_watchdog(
             process.pid(),
             process.clone(),
             limits,

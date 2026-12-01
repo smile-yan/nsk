@@ -20,7 +20,7 @@
 | 13 | CLI（§ Phase 13） | ✅ 完成 | doctor/capabilities/run/inspect/cleanup + `--relax-unsupported` |
 | 14 | Stability & Security（§16） | ✅ 完成 | 安全/压力/恢复测试矩阵、CI 矩阵 |
 | 15 | Windows Provider（§11） | ✅ 完成 | **Job Objects + 受限令牌 + AppContainer 隔离**：CREATE_SUSPENDED→作业分配→恢复、内存/进程数/CPU rate 硬限、UI 限制、整树终止、用量核算、完成端口限值事件（`oom_events`/`pids_limit_hits` → 确定性判定）；受限令牌 spawn（CreateProcessAsUserW + 自管管道 + 句柄继承白名单，探针功能验证后报 Available）；AppContainer profile + 容器 spawn（PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES）+ §11.5 真实安全验证（探针按域证明 fs 越权写拒绝/授权写允许与 network loopback 拒绝，`appcontainer_windows` 套件复核）；**fs/network 策略已接线**（能力按域声明、prepare 建 profile 并授权作用域、spawn 进容器、cleanup 删 profile）；windows CI 集成测试 |
-| 16 | macOS Provider（§12） | ✅ 完成 | **Seatbelt PoC**：sandbox-exec 拒绝式 profile（workspace 写隔离 + 网络策略 + setuid 拒绝）、探针功能验证、supervisor 看门狗（内存/进程数反应式执行）、macOS 验收测试；macOS CI 覆盖 |
+| 16 | macOS Provider（§12） | ✅ 完成 | **Seatbelt PoC**：sandbox-exec 拒绝式 profile（workspace 写隔离 + 网络策略 + setuid 拒绝 + 凭据库读拒绝）、探针功能验证（含读拒绝正负对照）、机制守门 + 进程内 `sandbox_init` 后备、supervisor 看门狗（kqueue 事件驱动 + 自适应采样 + 无宽限期击杀，内存/进程数反应式执行）、macOS 验收测试；macOS CI 覆盖 |
 | 17 | 使用示例集（文档/开发体验） | ✅ 完成 | [examples/](../examples/)（`nsk-examples`，workspace 成员）：6 个可运行单文件场景（隔离执行/资源限制/超时/事件/调度/CLI 代码路径）+ 示例目录 README，随 CI 编译与 clippy 检查 |
 
 > Linux 特定路径（bwrap/cgroups/seccomp 运行时行为）的开发机验证为
@@ -65,8 +65,7 @@
    系统树对 ALL APPLICATION PACKAGES 默认可读、CPU rate 为节流不产生
    限值事件。
 6. macOS：sandbox-exec 已被 Apple 废弃（PoC 级边界，探针功能验证）；
-   读路径无法按路径收敛（`deny_host_paths` fail-closed）；内存/进程数
-   限制为看门狗反应式执行（有超调窗口，诊断明示）。替代机制已评估
+   内存/进程数限制为看门狗反应式执行（诊断明示）。替代机制已评估
    （[macos-sandbox-alternative-evaluation.md](macos-sandbox-alternative-evaluation.md)，
    2026-11-30）：App Sandbox 不适用、Endpoint Security 仅列需 root +
    Apple entitlement 的 L2 预案、虚拟化归强隔离档，故**维持 Seatbelt**；
@@ -76,3 +75,16 @@
    SBPL，应用后以越权金丝雀自检，失败即中止），仅在 CLI 不可用时启用并
    在诊断中标注「未经文档化」；已知约束见
    [macos-provider.md](macos-provider.md)。
+   读路径与看门狗两项已收口（2026-12-01）。**读路径**：全量
+   `file-read` 白名单经评估不实施（清单随系统/工具链漂移，漏项即全部
+   二进制不可用），改为**定向读拒绝**——全局 `file-read*` 之后追加一条
+   凭据库 `deny`（固定 10 条：`.ssh`/`.aws`/`Library/Keychains` 等），
+   探针做正负对照功能验证、端到端有正负对照测试；`filesystem.deny_host_paths`
+   （未列出宿主路径不可达）在 macOS 上**仍 fail-closed**，能力口径不变；
+   评估见 [macos-read-path-evaluation.md](macos-read-path-evaluation.md)。
+   **看门狗**：成员集合改 kqueue `NOTE_FORK`/`NOTE_EXIT` 事件驱动、
+   内存采样按增长率自适应（3–10 ms，启动期 200 ms 内固定 3 ms）、击杀取消
+   SIGTERM 宽限期。实测进程超调 22→5 个（limit 4）、内存峰值
+   491→99–136 MiB（limit 96 MiB）；
+   仍属反应式机制，超调下界为「采样间隔 × 增长率」，能力报告保持
+   `⚠️ reactive`。

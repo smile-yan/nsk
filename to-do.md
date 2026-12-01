@@ -1,7 +1,7 @@
 # NSK 待办事项清单
 
 > 梳理自 `docs/development-plan.md`(已知差异与后续项)、各 Provider 文档
-> (「后续方向」)与代码现状,截至 2026-11-30(V0.2 三平台 Provider)。
+> (「后续方向」)与代码现状,截至 2026-12-01(V0.2 三平台 Provider)。
 > 源头均标注,完成后可对照勾销。
 
 ## 一、Windows Provider 能力补齐(高优先级)
@@ -127,11 +127,43 @@
       L1.5 解法写在 macos-provider.md)、本会话处于沙箱内故成功分支待
       macOS CI 验证。跨平台 326 项测试、Windows/Linux 目标
       `cargo check` 与 clippy 通过。
-- [ ] **读路径收敛评估**:Seatbelt deny-write 模式下读路径无法按路径
-      收敛(`deny_host_paths` fail-closed);白名单化 file-read 需维护
-      完整系统路径清单,收益/成本待评估后决定是否实施。
-- [ ] **看门狗超调窗口收紧**:内存/进程数限制为看门狗反应式执行,
-      收紧方案:更短轮询间隔 / kqueue 事件驱动。
+- [x] **读路径收敛评估 + 定向读拒绝落地**：2026-12-01 完成。新增
+      [docs/macos-read-path-evaluation.md](docs/macos-read-path-evaluation.md)，
+      以实测事实（共享缓存迁到 `/System/Volumes/Preboot/Cryptexes/OS/…`、6.2 GB；
+      `/System/Library/PrivateFrameworks` 2232 项；`/usr/lib/*.dylib` 仅 12 个；
+      工具链落在 `/Library/Developer/CommandLineTools`、`/opt/homebrew` 与用户目录；
+      Apple `application.sb` 974 行 / 35 条 `allow file-read`）判定**不做全量
+      `file-read` 白名单**——清单随系统与工具链漂移，漏一项即「任何二进制都起不来」，
+      与「跑任意二进制」的契约冲突，且失败代价与收益不对称。改为落地**定向读拒绝**：
+      `seatbelt::build_profile` 在全局 `(allow file-read*)` 之后追加一条
+      `(deny file-read* (subpath …))`（SBPL 后出现者覆盖先出现者；Apple 自身
+      `application.sb` 第 80/81/93 行即此用法），清单固定 10 条凭据库
+      （`.ssh`/`.gnupg`/`.aws`/`.kube`/`.docker`/`.netrc`/`.npmrc`/
+      `.git-credentials`/`.config/gh`/`Library/Keychains`），由
+      `MacOSProviderConfig::deny_host_credentials`（默认开）与
+      `extra_read_deny_paths` 控制；包含 workspace 或 `writable_paths` 的条目
+      丢弃并写进诊断。探针每次做一对正负对照（无 deny 时 `cat` 成功 / 有 deny
+      时必须 EPERM）才报 `read_deny = Available`，否则降级诊断；端到端
+      `host_credential_paths_are_not_readable` 同样正负对照。`deny_host_paths`
+      语义（未列出宿主路径不可达）仍 fail-closed，能力报告口径不变。
+- [x] **看门狗超调窗口收紧**：2026-12-01 完成。原实现每 150 ms 扫全机 pid 表 +
+      汇总 footprint，判定后还要走 SIGTERM→500 ms 宽限→SIGKILL，最坏超调
+      ≈650 ms；缩短轮询不可行（单次迭代成本是全 pid 空间扫描）。改为
+      （`nsk-supervisor/src/watchdog/{mod,events}.rs`）：**成员集合事件化** ——
+      kqueue `EVFILT_PROC` + `NOTE_FORK`/`NOTE_EXIT` 跟踪 leader 与后代，子进程用
+      `proc_listchildpids(2)` 发现，且只登记仍在沙盒进程组内的 pid（`NOTE_TRACK`
+      在 macOS 返回 `ENOTSUP`，实测），每 1 s 与一次组扫描对账，兜住 fork+exit
+      竞争 / `EV_ERROR` / `setpgid` 逃逸；**内存采样自适应** —— 仍用
+      `EVFILT_TIMER`（kqueue 无内存过滤器），间隔取「距上限预测时间 / 4」，夹在
+      3–10 ms，达到 75%、速率未知、以及出生后 200 ms 启动窗口内直接用 3 ms
+      （启动突发对速率估计不可见）；**击杀无宽限期** —— 判定超限即
+      `killpg(SIGKILL)`，随后才通知 supervisor 记账（证据计数 → `MemoryLimitExceeded`/
+      `ProcessLimitExceeded`）；kqueue 不可用或 `prefer_polling` 时退回原轮询循环
+      （能力不变，粒度回到 150 ms）。实测（本机 macOS 26.6.2）：fork 循环 3 ms/子进程、
+      limit=4 时峰值进程数 14–22 → **5**；4 MiB 块紧循环（≈2.5 GB/s）、limit=96 MiB
+      时峰值内存 491 MiB → **99–136 MiB**。看门狗跑在独立线程（不依赖 tokio
+      runtime，进程退出或击杀后自终止，`max_lifetime` 兜底），证据新增
+      `peak_processes` 供超调断言。
 
 ## 三、Linux Provider 收尾
 
@@ -206,6 +238,17 @@
   EffectivePolicy/workspace 的诊断),因此「经后备路径生效」目前通过探针
   诊断(`doctor`)、`tracing::warn!` 与计划形态体现;若要进结果文档需让
   `PreparedSandbox` 携带诊断,属独立改动。
+- 2026-12-01 **第二节（macOS Provider 后续方向）全部完成**：读路径收敛
+  评估落地为独立文档 + 定向读拒绝（凭据库 deny-list，探针正负对照验证）；
+  看门狗由 150 ms 全 pid 扫描改为 kqueue 事件驱动 + 自适应采样 + 无宽限期
+  击杀，实测进程超调 22→5、内存峰值 491→99–136 MiB。`deny_host_paths`
+  与 `isolate_root` 仍 fail-closed，两项能力口径（内存/进程数 = 反应式）
+  未变。
+- 2026-12-01 测试口径：`cargo test --workspace -- --list` 为 **344 项**
+  （含 5 项 `#[ignore]`），README 已由 329 改为 344。本机执行时 6 项
+  macOS 探针相关用例失败，原因是本会话进程自身在沙箱内、`sandbox_apply`
+  返回 `EPERM`（[docs/testing.md](docs/testing.md) 已记录的环境约束），
+  非代码回归；对应成功分支由 macOS CI 覆盖。
 - 代码中无 TODO/FIXME/XXX 注释残留(已全量 grep 确认),所有待办均
   汇聚在文档层。
 - 能力报告原则:以上能力项完成并验证前,Provider 如实上报
