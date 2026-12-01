@@ -9,6 +9,13 @@ env:
   CARGO_TERM_COLOR: always
   # Fast, deterministic dependency resolution.
   CARGO_INCREMENTAL: 0
+  # actions/checkout bootstraps the repo with `git init`, which prints git's
+  # default-branch advice (it starts on `master` even though the project is
+  # `main`). Pinning the initial branch silences that advisory without adding
+  # a pre-checkout step to every job.
+  GIT_CONFIG_COUNT: "1"
+  GIT_CONFIG_KEY_0: init.defaultBranch
+  GIT_CONFIG_VALUE_0: main
 
 # NOTE: actions/checkout must stay >= v5 — v4 targets the Node.js 20 runtime,
 # which GitHub runners now force onto Node.js 24 and flag as deprecated.
