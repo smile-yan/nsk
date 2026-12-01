@@ -4,7 +4,7 @@
 
 NSK 在宿主操作系统上为任意程序建立受策略约束的执行环境：隔离建立、资源限制、进程管理、监控、终止与资源回收。它不依赖任何业务系统——通过 Rust API 复用，附带一个开发诊断 CLI。
 
-> 当前状态：**V0.2 · 三平台 Provider**。Linux 是参考平台（bubblewrap +
+> 当前状态：**v0.1.0 · 三平台 Provider**。Linux 是参考平台（bubblewrap +
 > namespaces + cgroups v2 + 可选 seccomp）；macOS Provider 为 Seatbelt
 > PoC（sandbox-exec 拒绝式 profile + 看门狗，实测验收）；Windows Provider
 > 为 Job Objects + 受限令牌 spawn（`drop_privileges` 默认开，
