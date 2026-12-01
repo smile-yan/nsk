@@ -261,6 +261,45 @@
       的「任何平台都能全绿」改为「常规开发机 / CI runner 可全绿」,并注明
       进程自身被沙箱包裹时 macOS `sandbox_apply` 返回 `EPERM` 导致 Seatbelt
       探针及单测失败(环境约束,非代码回归)。
+- [x] **设计书进度块同步至 Phase 18 / 383 项**:2026-12-01 完成。头部由
+      「Phase 0–16 / 309 项」更新为「Phase 0–18 / 383 项(含 6 项
+      `#[ignore]`)」,Phase 表补 Phase 17(使用示例集)/18(跨进程控制面 +
+      磁盘用量档)两行,交付总览的 crate 行数按实测改为 ~28,300 行、
+      文档行补 run-registry/两篇 macOS 评估/disk-quota,§18.1 增
+      Phase 17/18 小节(标注「里程碑后追加」)、§18.2 Sprint 表增
+      Sprint 14+/15+、里程碑行注明 Phase 17/18 不改变 §19 定义,并补
+      实现偏差第 8/9 条(示例集为独立 workspace 成员、追加阶段的编号来由)。
+- [x] **文档口径复核(全仓)**:2026-12-01 完成。逐篇比对代码与 CI 现状:
+      `cargo test --workspace -- --list` 实测 383 项、`#[ignore]` 6 项、
+      crates 共 12 个 + `examples` 成员,与 README/testing/development-plan
+      一致;顺带修掉两处失真——设计书「309 项 / 21,100 行 / 2 项 Windows
+      专属单测」与 README「8 项 Windows 专属单测」(本机口径不计数,已改为
+      不写死数字),development-plan 标题日期由 2026-11-21 改为 2026-12-01。
+
+## 六、文档已声明、尚未排期的后续方向
+
+> 2026-12-01 文档复核补齐:以下四项在各 Provider 文档中已明确写为「后续 /
+> 若触发才做」,此前未进入本清单。均**非缺陷**,不改变当前能力口径
+> (fail-closed 不变),故不排期,列此以便将来对照。
+
+来源:[docs/windows-provider.md](docs/windows-provider.md)「后续方向」、
+[docs/macos-provider.md](docs/macos-provider.md)「已知约束」。
+
+- [ ] **Windows 写作用域授权回滚**:当前 AppContainer profile 授权给
+      workspace/策略作用域的 ACE 与 Low 标签在 `cleanup` 后保留(profile 删除
+      不影响目录 ACL),需在 cleanup 中按创建时快照回滚。
+- [ ] **Windows `LoopbackOnly` 支持评估**:需
+      `NetworkIsolationSetAppContainerConfig` 的 loopback 豁免,属**机器级**
+      配置(需管理员),与「沙盒内自足」冲突,先评估再决定是否提供。
+- [ ] **Windows 限值事件的运行中介入**:当前限值事件只用于**判定**
+      (内存为预防式拒绝、进程数为拒绝创建),不需要运行中击杀;若将来引入
+      CPU 时间预算,可用 `JOB_OBJECT_CPU_RATE_CONTROL_NOTIFY` 事件化后按
+      同一通道处理。
+- [ ] **macOS L1.5:自 re-exec 单线程引导**:`sandbox_init` 非
+      async-signal-safe,现挂在 fork 后、exec 前的多线程子副本里(钩子不分配,
+      但库内部会分配)。若该风险被现实触发,正确解法是先 re-exec 一个
+      单线程引导进程、在其中 `sandbox_init` 后再 `exec` 目标,而非加重
+      pre-exec 钩子。当前 CLI 优先 + 后备仅在 CLI 缺失时启用,风险可接受。
 
 ## 备注
 
@@ -312,6 +351,13 @@
   `cargo check --workspace --all-targets` 对
   `x86_64-pc-windows-msvc` 与 `x86_64-unknown-linux-gnu` 通过,
   `cargo clippy --workspace --all-targets` 无告警。
+- 2026-12-01 **文档层收口(第五节补两项 + 新增第六节)**:设计书进度块由
+  Phase 0–16 / 309 项推进到 Phase 0–18 / 383 项,并补 Phase 17/18 章节、
+  Sprint 行与实现偏差 8/9;全仓文档口径复核(383 项 / 6 项 `#[ignore]` /
+  12 内核 crate + `examples` 成员 / ~28,300 行)与代码一致。第六节把各文档
+  已声明但未排期的四项后续方向(Windows 写授权回滚、`LoopbackOnly` 评估、
+  限值事件运行中介入、macOS L1.5 自 re-exec 引导)显式列账——都不是缺陷,
+  不改变 fail-closed 与能力口径。
 - 代码中无 TODO/FIXME/XXX 注释残留(已全量 grep 确认),所有待办均
   汇聚在文档层。
 - 能力报告原则:以上能力项完成并验证前,Provider 如实上报

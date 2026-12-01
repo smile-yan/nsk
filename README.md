@@ -130,7 +130,7 @@ CPU 配额无强制机制，降级为告警并明示（cpu_time 经 rlimit 仍�
 
 ## 测试
 
-383 项测试（macOS 主机实测；Windows 主机另含 8 项仅 Windows 编译的单测与 5 项 AppContainer 套件）：单元、集成、安全（攻击矩阵）、压力（`--ignored`）、恢复、跨进程控制（真实两进程 `ps`/`cancel`）、磁盘看门狗，
+383 项测试（macOS 主机实测口径；Windows 主机另含仅 Windows 编译的单测与 5 项 AppContainer 套件）：单元、集成、安全（攻击矩阵）、压力（`--ignored`）、恢复、跨进程控制（真实两进程 `ps`/`cancel`）、磁盘看门狗，
 外加平台验收（Linux §20.2 隔离矩阵、macOS Seatbelt 验收、Windows Job
 Object + AppContainer 隔离验收）。所有涉及进程的测试共享单一 runtime 以避免
 SIGCHLD 竞争。详见 [docs/testing.md](docs/testing.md)。
@@ -145,6 +145,8 @@ SIGCHLD 竞争。详见 [docs/testing.md](docs/testing.md)。
 - [macOS Provider](docs/macos-provider.md) / [Windows Provider](docs/windows-provider.md)
 - [macOS 沙箱机制后继方案评估](docs/macos-sandbox-alternative-evaluation.md)
 - [macOS 读路径收敛评估](docs/macos-read-path-evaluation.md)
+- [跨进程运行注册表与远程取消](docs/run-registry.md)
+- [磁盘限额机制评估](docs/disk-quota-evaluation.md)
 - [测试体系](docs/testing.md)
 - [开发计划与进度](docs/development-plan.md)
 

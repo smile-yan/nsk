@@ -4,19 +4,19 @@
 
 项目定位：独立的操作系统级受限程序执行内核
 
-> ## 📌 开发进度（2026-11-30 更新）
+> ## 📌 开发进度（2026-12-01 更新）
 >
-> **Phase 0–16 已实现并通过 309 项自动化测试（macOS 主机实测；Windows 主机另含 2 项仅 Windows 编译的单测与 5 项 AppContainer 套件）；Windows / macOS Provider 已完成（Phase 15/16），运行时验收由对应平台 CI 执行。当前进度以 [docs/development-plan.md](docs/development-plan.md) 为准。**
+> **Phase 0–18 已实现并通过 383 项自动化测试（macOS 主机实测；Windows 主机另含仅 Windows 编译的单测与 5 项 AppContainer 套件）；Windows / macOS Provider 已完成（Phase 15/16），运行时验收由对应平台 CI 执行；Phase 17/18 为里程碑之后的工程与能力收口（可运行示例集、跨进程控制面、磁盘用量档）。当前进度以 [docs/development-plan.md](docs/development-plan.md) 为准。**
 >
 > ### 交付总览
 >
 > | 维度 | 数据 |
 > | --- | --- |
-> | Cargo Workspace | 12 个 crate，~21,100 行 Rust（含单元/集成测试；另有 `examples/` 约 600 行示例） |
-> | 自动化测试 | 309 项（单元 / 集成 / 安全 / 恢复；含 5 项 `#[ignore]` 压力与长探针用例，另行 `--ignored` 运行；平台验收用例按探针结果在无对应机制的主机上自动跳过） |
+> | Cargo Workspace | 12 个内核 crate，~28,300 行 Rust（含单元/集成测试）；另有 `examples/`（`nsk-examples`，workspace 成员，不计入内核 12 crate）约 600 行示例 |
+> | 自动化测试 | 383 项（单元 / 集成 / 安全 / 恢复 / 跨进程控制 / 磁盘看门狗；含 6 项 `#[ignore]` 压力与长探针用例，另行 `--ignored` 运行；平台验收用例按探针结果在无对应机制的主机上自动跳过） |
 > | 代码质量 | `cargo clippy --workspace --all-targets -- -D warnings` 零告警；`cargo fmt --check` 通过 |
 > | CI | GitHub Actions：Linux 全量隔离 / seccomp / 有界压力验收（安装 bubblewrap）+ macOS Seatbelt 验收 + Windows Job Objects / AppContainer 验收 + fmt + clippy |
-> | 文档 | README + docs/（架构、安全模型、策略、生命周期、Linux/Windows/macOS Provider、测试、开发计划） |
+> | 文档 | README + docs/（架构、安全模型、策略、生命周期、Linux/Windows/macOS Provider、跨进程运行注册表、磁盘限额评估、macOS 沙箱后继方案与读路径评估、测试体系、开发计划） |
 >
 > ### Phase 完成状态（§18.1 对照）
 >
@@ -39,6 +39,8 @@
 > | 14 | Stability & Security（安全 / 压力 / 恢复测试矩阵） | ✅ 完成* |
 > | 15 | Windows Provider | ✅ 完成（Job Objects + 受限令牌 spawn + AppContainer fs/network 隔离 + 完成端口限值事件判定，windows CI 运行时验收） |
 > | 16 | macOS Provider | ✅ 完成（Seatbelt PoC + 看门狗，macOS 本机 + CI 验收） |
+> | 17 | 使用示例集（文档 / 开发体验） | ✅ 完成（`nsk-examples`：6 个可运行单文件场景 + 示例 README，随 CI 编译与 clippy 检查） |
+> | 18 | 跨进程控制面 + 磁盘用量档 | ✅ 完成（运行注册表 + 取消信箱：`nsk ps` / `nsk inspect --id` / `nsk cancel`；磁盘经评估无硬配额，落地为运行时用量看门狗 + `disk_limit_hits` 证据判定） |
 >
 > \* Linux 特定运行时路径（bwrap / cgroups / seccomp）在本开发机（macOS arm64）上完成**编译验证 + 单元测试**；**运行时隔离验收由 Linux CI 执行并通过**（CI 安装 bubblewrap，运行 §20.2 隔离/资源/安全测试、§10.8 seccomp 运行时验证与有界压力测试；2026-11-21 起全绿）。
 >
@@ -51,6 +53,8 @@
 > 5. **seccomp allowlist 为实验性且默认关闭**（§10.8 谨慎原则）：BPF 生成器有结构测试 + 语义解释器测试，默认动作 EPERM（遗漏只影响兼容性不影响安全面）；已完成 aarch64 运行时验证并接入 Linux CI（x86_64）持续验证（`nsk-provider-linux/tests/seccomp_linux.rs`），其余目标环境验证后方可启用。
 > 6. **取消与检查的跨进程化（第二阶段）**：`run` 期间 SIGINT→cancel 之外，新增**跨进程运行注册表 + 取消信箱**（`nsk-runtime::run_registry`）——属主进程把 `record.json` 写到每用户状态目录并以 1 s 心跳刷新，`nsk ps` / `nsk inspect --id` 读记录，`nsk cancel <id>` 投放请求由属主走同一套生命周期取消。**不引入常驻守护进程**：取消必须由拥有进程树的进程执行，守护进程只会多出一个需要被监督的生命周期属主，且无法区分「取消」与「崩溃」。详见 [docs/run-registry.md](docs/run-registry.md)。
 > 7. **Supervisor 配置翻译集中在 `nsk_provider::traits::supervisor_config`**：wall-time / 输出限额 / terminate_on_limit 由 EffectivePolicy 统一推导，各 Provider 强制语义一致。
+> 8. **示例集是独立 workspace 成员 `nsk-examples`**（[examples/](examples/)）：不属内核分层，只依赖内核公共 API 与 CLI 库，随 CI 编译与 clippy 检查——示例一旦腐化立刻被 CI 抓住（Phase 17）。
+> 9. **计划外追加阶段 Phase 17/18**：§18.1 的 Phase 0–16 是原定范围；Phase 17（示例集）与 Phase 18（跨进程控制面 + 磁盘用量档）在里程碑之后补入，编号沿用开发计划序列，内容见 §18.3 与 [docs/development-plan.md](docs/development-plan.md)。
 >
 > ### 已知边界（诚实声明）
 >
@@ -69,7 +73,7 @@
 > cargo run -p nsk-cli -- run --profile strict -- /bin/sh -c 'echo hello'
 > ```
 >
-> 里程碑对照（§19）：M1–M12 全部达成（M5/M6/M8/M10 的运行时验收由 Linux CI 执行，M11 由 windows CI、M12 由 macOS 本机 + CI）。
+> 里程碑对照（§19）：M1–M12 全部达成（M5/M6/M8/M10 的运行时验收由 Linux CI 执行，M11 由 windows CI、M12 由 macOS 本机 + CI）。Phase 17/18 为里程碑之后追加的工程与能力收口项，不改变 §19 的里程碑定义。
 
 ---
 
@@ -2218,6 +2222,27 @@ Test System
 
 **交付：macOS Provider PoC，取决于可用系统机制。**
 
+### **Phase 17 — 使用示例集（里程碑后追加）**
+
+- 可运行示例（隔离执行 / 资源限制 / 墙钟超时 / 生命周期事件 / 批量调度 / CLI 代码路径）。
+- `nsk-examples` 作为 workspace 成员，随 CI 编译与 clippy 检查。
+- 示例目录 README 与 README「快速开始」互指。
+
+**交付：6 个可运行场景 + 文档，全部随 CI 校验。**
+
+### **Phase 18 — 跨进程控制面与磁盘用量档（里程碑后追加）**
+
+- 跨进程运行注册表（每沙盒 `record.json`，原子替换，心跳判活）。
+- 取消信箱（属主轮询 `cancel.request`，走同一套 `lifecycle::cancel`）+ `nsk ps` / `nsk inspect --id` / `nsk cancel`。
+- 磁盘限额机制评估（三平台均无非特权目录级硬配额 → `disk_quota` 仍 `Unsupported`）。
+- 运行时工作目录用量看门狗（自适应采样、条目预算、超限整树终止、`disk_limit_hits` 证据）。
+
+**交付：跨进程控制面可用（不引入常驻守护进程）+ 磁盘用量反应式执行档，`NSK4300` 诊断可观测。**
+
+> Phase 17/18 不在 §18.1 原计划内，为里程碑（M1–M12）之后的追加项；实际结论与限制以
+> [docs/development-plan.md](docs/development-plan.md)、[docs/run-registry.md](docs/run-registry.md)、
+> [docs/disk-quota-evaluation.md](docs/disk-quota-evaluation.md) 为准。
+
 ## **18.2 Sprint 规划**
 
 | Sprint     | 重点                      | 交付                      |
@@ -2235,6 +2260,8 @@ Test System
 | Sprint 11  | Stability               | 稳定性及回归测试                |
 | Sprint 12+ | Windows                 | Windows Provider        |
 | Sprint 13+ | macOS                   | macOS Provider          |
+| Sprint 14+ | 示例与开发体验（追加）            | `nsk-examples` + 示例文档   |
+| Sprint 15+ | 跨进程控制面 + 磁盘档（追加）       | 注册表/取消信箱 + 用量看门狗       |
 
 以上 Sprint 是规划参考，并不意味着所有阶段能在固定周期内完成。安全验证、平台权限及资源控制实现可能显著影响排期。
 

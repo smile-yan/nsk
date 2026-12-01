@@ -1,6 +1,6 @@
 # NSK 开发计划与进度（§18）
 
-## Phase 完成状态（2026-11-21）
+## Phase 完成状态（2026-12-01）
 
 | Phase | 内容 | 状态 | 交付物 |
 | --- | --- | --- | --- |
@@ -39,6 +39,9 @@
 - M9 Scheduler ✅ · M10 Release Candidate ✅
 - M11 Windows Provider MVP ✅（windows CI 验收）
 - M12 macOS Provider PoC ✅（macOS 本机 + CI 验收）
+
+> Phase 17（使用示例集）与 Phase 18（跨进程控制面 + 磁盘用量档）是 M1–M12
+> 达成之后追加的工程与能力收口项，不改变 §19 的里程碑定义。
 
 ## 已知差异与后续项
 

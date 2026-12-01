@@ -8,8 +8,9 @@ cargo run -p nsk-examples --example hello_sandbox
 ```
 
 > 示例命令基于 POSIX shell（`/bin/sh`）。Linux 上获得完整隔离（bubblewrap +
-> namespaces + cgroups v2）；macOS 为 Seatbelt PoC；Windows Provider 无
-> fs/network 隔离；mock Provider 无任何隔离（显式放宽后仅用于测试）。所有
+> namespaces + cgroups v2）；macOS 为 Seatbelt PoC（含凭据库读拒绝）；Windows
+> 为 Job Objects 硬限 + 受限令牌 + AppContainer 文件系统/网络隔离（能力按探针
+> 结果声明）；mock Provider 无任何隔离（显式放宽后仅用于测试）。所有
 > 平台降级都显式记录在结果 diagnostics 中，绝不静默。
 
 ## 示例目录
@@ -32,6 +33,10 @@ cargo run -p nsk-examples --example hello_sandbox
 - **macOS**：mount namespace 不可用 → host-path 隐藏 / 根重映射被显式丢弃，
   文件系统隔离由 Seatbelt 承担；内存为看门狗反应式（有超调窗口，diagnostics
   明示），可能以 `MemoryLimitExceeded` 或兜底 `TimeLimitExceeded` 收场；
+- **Windows**：请求 fs/network 隔离时沙盒真的跑在 AppContainer 里（工作区可写、
+  作用域外写被拒、无网络外联）；内存/进程数由 Job Object 硬限，超限经完成端口
+  内核事件确定性判定为 `MemoryLimitExceeded` / `ProcessLimitExceeded`；无根
+  重映射、无网络 capability（`Disabled` 之外的网络策略被拒绝）；
 - **mock Provider**：无隔离、无强制 → 仅剩内核监督的 wall-time 兜底，示例
   会打印明确的降级说明。
 
