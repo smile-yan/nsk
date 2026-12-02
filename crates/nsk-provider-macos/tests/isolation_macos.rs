@@ -207,16 +207,17 @@ async fn network_is_disabled() {
                   \x20   print(\"CONNECTED\")\n\
                   except OSError as e:\n\
                   \x20   print(\"ERRNO\", e.errno)";
-    let result = rt
-        .execute(spec(
-            CommandSpec::new("/usr/bin/python3").arg("-c").arg(script),
-        ))
-        .await
-        .unwrap();
+    let mut s = spec(CommandSpec::new("/usr/bin/python3").arg("-c").arg(script));
+    // Same reasoning as the loopback test below: interpreter startup is the
+    // dominant cost here, not the denial this test asserts.
+    s.policy.resources.wall_time = Duration::from_secs(30);
+    let result = rt.execute(s).await.unwrap();
     let out = result.output.stdout.text();
     assert!(
         out.contains("ERRNO 1"),
-        "socket operations must be denied with EPERM (errno 1), got: {out}"
+        "socket operations must be denied with EPERM (errno 1), got: status={:?} stdout={out:?} stderr={:?}",
+        result.status,
+        result.output.stderr.text()
     );
     assert!(
         !out.contains("CONNECTED"),
@@ -243,12 +244,28 @@ async fn loopback_only_allows_local_binds_and_denies_external() {
                   \x20   print(\"EXTERNAL\", e.errno)";
     let mut s = spec(CommandSpec::new("/usr/bin/python3").arg("-c").arg(script));
     s.policy.network = nsk_core::policy::NetworkPolicy::LoopbackOnly;
+    // Wall time is not what this test is about. Measured on
+    // macos-26-arm64: a cold `/usr/bin/python3` startup under Seatbelt plus
+    // the 2 s connect budget already costs ~4.3 s, i.e. it sat inside the
+    // default 5 s wall clock and the sandbox was killed before `BOUND` was
+    // printed — the assertion then saw empty stdout ("loopback bind must
+    // succeed: ") and the run flaked. Give the network assertions the same
+    // generous margin the watchdog tests use.
+    s.policy.resources.wall_time = Duration::from_secs(30);
     let result = rt.execute(s).await.unwrap();
     let out = result.output.stdout.text();
-    assert!(out.contains("BOUND"), "loopback bind must succeed: {out}");
+    assert!(
+        out.contains("BOUND"),
+        "loopback bind must succeed: status={:?} stdout={out:?} stderr={:?} diagnostics={:?}",
+        result.status,
+        result.output.stderr.text(),
+        result.diagnostics
+    );
     assert!(
         out.contains("EXTERNAL 1"),
-        "external connect must be EPERM (errno 1), got: {out}"
+        "external connect must be EPERM (errno 1), got: status={:?} stdout={out:?} stderr={:?}",
+        result.status,
+        result.output.stderr.text()
     );
 }
 
