@@ -89,6 +89,20 @@ impl ProviderResources for LinuxResources {
         self
     }
 
+    /// Move the spawned process into this sandbox's cgroup.
+    ///
+    /// Without this the limits configured in `setup_cgroup` are applied to an
+    /// **empty** group: memory.max / pids.max never bind, `memory.current` /
+    /// `pids.events` stay at zero (so §7.4 evidence is always missing), and
+    /// `cgroup.kill` has nothing to kill. The base trait default is a no-op,
+    /// which is right for providers without cgroups but silently wrong here.
+    fn attach(&self, pid: u32) -> Result<(), SandboxError> {
+        match &self.cgroup {
+            Some(cgroup) => cgroup.attach(pid),
+            None => Ok(()),
+        }
+    }
+
     fn kill_all(&self) -> Result<(), SandboxError> {
         if let Some(cg) = &self.cgroup {
             cg.kill_all()?;
@@ -431,6 +445,18 @@ impl SandboxProvider for LinuxProvider {
         ctx: SpawnContext,
     ) -> Result<RunningSandbox, SandboxError> {
         let mut process_spec = prepared.plan.clone().into_process_spec();
+
+        // Join the sandbox cgroup **before exec**: attaching after `spawn()`
+        // loses the race against bwrap's early re-exec, which leaves the
+        // sandboxed command in the parent cgroup (limits silently unenforced).
+        if let Some(cgroup) = prepared
+            .resources
+            .as_ref()
+            .and_then(|res| res.as_any().downcast_ref::<LinuxResources>())
+            .and_then(|linux| linux.cgroup.as_ref())
+        {
+            process_spec = process_spec.cgroup_procs(cgroup.group.join("cgroup.procs"));
+        }
 
         // Hand the seccomp profile to bwrap via a fixed aux fd (§10.8):
         // the supervisor opens the file pre-exec and dups it onto the fd

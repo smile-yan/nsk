@@ -35,6 +35,15 @@ pub struct ProcessSpec {
     /// Files opened pre-exec and duplicated onto fixed fds (launcher aux
     /// fds such as bwrap's `--seccomp`).
     pub pre_open_files: Vec<(PathBuf, i32)>,
+    /// cgroup v2 `cgroup.procs` the child joins **in its own pre-exec hook**.
+    ///
+    /// Attaching after `spawn()` races with launchers that fork immediately
+    /// (bubblewrap re-execs itself as the PID-namespace init), and losing that
+    /// race puts the whole sandbox outside the cgroup: `memory.max` /
+    /// `pids.max` never bind, `memory.current` / `pids.events` stay at zero,
+    /// and `cgroup.kill` has nothing to kill. Joining before `exec` closes the
+    /// window — every descendant inherits the membership.
+    pub cgroup_procs: Option<PathBuf>,
     /// Extra `CreateProcess` flags (Windows only; e.g. `CREATE_SUSPENDED`
     /// so a provider can assign the child to a Job Object before resume).
     pub creation_flags: u32,
@@ -56,9 +65,16 @@ impl ProcessSpec {
             process_group: true,
             rlimits: Vec::new(),
             pre_open_files: Vec::new(),
+            cgroup_procs: None,
             creation_flags: 0,
             inline_sandbox: None,
         }
+    }
+
+    /// Join this cgroup in the pre-exec hook (see [`ProcessSpec::cgroup_procs`]).
+    pub fn cgroup_procs(mut self, path: impl Into<PathBuf>) -> Self {
+        self.cgroup_procs = Some(path.into());
+        self
     }
 
     /// macOS: apply `inline` in the pre-exec hook (see [`InlineSandbox`]).
@@ -276,6 +292,9 @@ pub(crate) fn build_command_diag(
         for (path, fd) in &spec.pre_open_files {
             apply_pre_open(&mut cmd, path.clone(), *fd)?;
         }
+        if let Some(path) = &spec.cgroup_procs {
+            apply_cgroup_membership(&mut cmd, path.clone())?;
+        }
     }
     #[cfg(windows)]
     {
@@ -386,6 +405,63 @@ fn install_fd_at(fd: i32, target_fd: i32) -> std::io::Result<()> {
     // SAFETY: fcntl on an fd this process owns.
     if unsafe { libc::fcntl(target_fd, libc::F_SETFD, 0) } == -1 {
         return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Write this process into a cgroup v2 group before `exec`.
+///
+/// The file is opened **in the parent**: the child already has its request
+/// `RLIMIT_NOFILE` applied by then (often as low as 64), so opening it after
+/// `fork` fails with `EMFILE` under any real fd load. The child only writes
+/// its pid through the inherited descriptor — raw syscalls, a stack buffer and
+/// no allocation, because the hook runs between `fork` and `exec`.
+#[cfg(unix)]
+fn apply_cgroup_membership(
+    cmd: &mut tokio::process::Command,
+    path: PathBuf,
+) -> Result<(), SandboxError> {
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .map_err(|e| SandboxError::Spawn(format!("join cgroup {}: {e}", path.display())))?;
+    let fd = std::os::unix::io::AsRawFd::as_raw_fd(&file);
+    // SAFETY: the closure only calls getpid/write — both async-signal-safe.
+    unsafe {
+        cmd.pre_exec(move || {
+            // Keep the descriptor alive for the duration of the hook.
+            let _guard = &file;
+            let pid = libc::getpid() as u32;
+            let mut buf = [0u8; 12];
+            let mut index = buf.len();
+            let mut value = pid;
+            loop {
+                index -= 1;
+                buf[index] = b'0' + (value % 10) as u8;
+                value /= 10;
+                if value == 0 {
+                    break;
+                }
+            }
+            let digits = &buf[index..];
+            let mut written = 0;
+            while written < digits.len() {
+                let rc = libc::write(
+                    fd,
+                    digits[written..].as_ptr().cast(),
+                    digits.len() - written,
+                );
+                if rc < 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(err);
+                }
+                written += rc as usize;
+            }
+            Ok(())
+        });
     }
     Ok(())
 }
