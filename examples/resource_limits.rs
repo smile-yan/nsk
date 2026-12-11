@@ -8,8 +8,6 @@
 //!
 //! * Linux (cgroup v2)     → `MemoryLimitExceeded`, confirmed by
 //!   `oom_events` from `memory.events` — a hard kill;
-//! * macOS (watchdog)      → reactive termination with overshoot, loudly
-//!   recorded in diagnostics (no silent pretend-enforcement);
 //! * mock provider         → no enforcement at all; only the wall-time
 //!   backstop remains → `TimeLimitExceeded` (degradation is explicit).
 //!

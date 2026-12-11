@@ -19,14 +19,10 @@ mod run;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum ProviderChoice {
-    /// Platform default (Linux on Linux, Seatbelt PoC on macOS,
-    /// Job Objects MVP on Windows).
+    /// Platform default (Linux on Linux, Job Objects MVP on Windows).
     Platform,
     /// Linux provider explicitly (works only on Linux hosts).
     Linux,
-    /// macOS provider (Seatbelt PoC: workspace-write + network isolation,
-    /// watchdog limits).
-    Macos,
     /// Windows provider (Job Objects MVP: process-set + resource limits,
     /// no fs/network isolation).
     Windows,
@@ -189,7 +185,6 @@ fn make_provider(choice: ProviderChoice) -> Result<Arc<dyn SandboxProvider>, Str
         ProviderChoice::Linux => Ok(Arc::new(nsk_provider_linux::LinuxProvider::new(
             nsk_provider_linux::LinuxProviderConfig::default(),
         ))),
-        ProviderChoice::Macos => Ok(Arc::new(nsk_provider_macos::MacOSProvider::new())),
         ProviderChoice::Windows => Ok(Arc::new(nsk_provider_windows::WindowsProvider::new())),
         ProviderChoice::Mock => Ok(nsk_runtime::create_mock_provider()),
     }

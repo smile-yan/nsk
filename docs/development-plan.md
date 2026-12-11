@@ -12,7 +12,7 @@
 | 5 | Linux Capability Probe（§10.3） | ✅ 完成 | bwrap/namespace/cgroup v2/seccomp 实测探针 |
 | 6 | Linux Isolation（§10.4-10.6） | ✅ 完成 | bwrap 参数生成、mount plan、env 隔离 |
 | 7 | Resource Controller（§7, §10.7） | ✅ 完成 | cgroup manager（create/limits/metrics/kill/destroy）、用量核算 |
-| 8 | Supervisor（§8） | ✅ 完成 | spawn/输出采集/终止/退出收集 + 23 测试 + macOS 看门狗 |
+| 8 | Supervisor（§8） | ✅ 完成 | spawn/输出采集/终止/退出收集 + 23 测试 |
 | 9 | Runtime Manager（§14） | ✅ 完成 | SandboxRuntime API、注册表、状态驱动、事件、CleanupManager |
 | 10 | Linux MVP（§20 验收） | ✅ 完成 | 端到端隔离测试（Linux CI 验证） |
 | 11 | Scheduler（§ Phase 11） | ✅ 完成 | FIFO + 并发预算 + 取消 + 6 测试 |
@@ -20,7 +20,7 @@
 | 13 | CLI（§ Phase 13） | ✅ 完成 | doctor/capabilities/run/inspect/cleanup + `--relax-unsupported` |
 | 14 | Stability & Security（§16） | ✅ 完成 | 安全/压力/恢复测试矩阵、CI 矩阵 |
 | 15 | Windows Provider（§11） | ✅ 完成 | **Job Objects + 受限令牌 + AppContainer 隔离**：CREATE_SUSPENDED→作业分配→恢复、内存/进程数/CPU rate 硬限、UI 限制、整树终止、用量核算、完成端口限值事件（`oom_events`/`pids_limit_hits` → 确定性判定）；受限令牌 spawn（CreateProcessAsUserW + 自管管道 + 句柄继承白名单，探针功能验证后报 Available）；AppContainer profile + 容器 spawn（PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES）+ §11.5 真实安全验证（探针按域证明 fs 越权写拒绝/授权写允许与 network loopback 拒绝，`appcontainer_windows` 套件复核）；**fs/network 策略已接线**（能力按域声明、prepare 建 profile 并授权作用域、spawn 进容器、cleanup 删 profile）；windows CI 集成测试 |
-| 16 | macOS Provider（§12） | ✅ 完成 | **Seatbelt PoC**：sandbox-exec 拒绝式 profile（workspace 写隔离 + 网络策略 + setuid 拒绝 + 凭据库读拒绝）、探针功能验证（含读拒绝正负对照）、机制守门 + 进程内 `sandbox_init` 后备、supervisor 看门狗（kqueue 事件驱动 + 自适应采样 + 无宽限期击杀，内存/进程数反应式执行）、macOS 验收测试；macOS CI 覆盖 |
+| 16 | macOS Provider（§12） | ❌ 已移除（2026-12-12） | 曾交付 Seatbelt PoC（sandbox-exec 拒绝式 profile + 进程内 `sandbox_init` 后备 + supervisor 看门狗）。按维护决策**整体删除**：provider crate、看门狗、内联沙盒、CLI 选项、CI job 与相关文档一并移除；`provider_factory` 在 macOS 主机上显式拒绝（fail-closed，无回退）。 |
 | 17 | 使用示例集（文档/开发体验） | ✅ 完成 | [examples/](../examples/)（`nsk-examples`，workspace 成员）：6 个可运行单文件场景（隔离执行/资源限制/超时/事件/调度/CLI 代码路径）+ 示例目录 README，随 CI 编译与 clippy 检查 |
 | 18 | 跨进程控制面 + 磁盘限额档 | ✅ 完成 | **运行注册表 + 取消信箱**（`nsk-runtime::run_registry` / `tracker`）：每沙盒 `record.json`（原子替换）+ 1 s 心跳 + 250 ms 取消轮询，`nsk ps` / `nsk inspect --id` / `nsk cancel` 跨进程可用，终态记录先于结果公布写盘；**不引入常驻守护进程**。**磁盘**：评估结论为三平台均无非特权目录级硬配额（[disk-quota-evaluation.md](disk-quota-evaluation.md)），`disk_quota` 保持 `Unsupported`，新增 `disk_watchdog` 能力 + 运行时看门狗（自适应采样 200 ms–2 s、5 万条目预算、超限整树终止、`disk_limit_hits` 证据 → `DiskLimitExceeded`）。|
 
@@ -28,8 +28,8 @@
 > **编译验证 + 单元测试**；**运行时验收已由 Linux CI 执行并通过**
 > （`.github/workflows/ci.yml` 的 linux-tests job 安装 bubblewrap，执行
 > §20.2 隔离验收、§10.8 seccomp 运行时验证与有界压力测试，2026-11-21
-> 起全绿）。macOS 路径在本机与 macOS CI **完整运行时验收**；Windows
-> 路径在 windows CI 运行时验收。
+> 起全绿）。Windows 路径在 windows CI 运行时验收；macOS 支持已移除，
+> 不再有对应验收。
 
 ## 里程碑（§19）
 
@@ -38,7 +38,7 @@
 - M8 Linux Kernel MVP ✅（Linux CI 验收通过）
 - M9 Scheduler ✅ · M10 Release Candidate ✅
 - M11 Windows Provider MVP ✅（windows CI 验收）
-- M12 macOS Provider PoC ✅（macOS 本机 + CI 验收）
+- ~~M12 macOS Provider PoC~~ ❌ 已撤回（2026-12-12，macOS 支持整体移除）
 
 > Phase 17（使用示例集）与 Phase 18（跨进程控制面 + 磁盘用量档）是 M1–M12
 > 达成之后追加的工程与能力收口项，不改变 §19 的里程碑定义。
@@ -61,7 +61,7 @@
    内核头文件审计与 aarch64 运行时验证（`seccomp_linux` 测试，Linux CI
    对 x86_64 持续执行），其余部署环境启用前仍需按环境验证。
 4. ~~磁盘硬配额：无机制，咨询性扫描（NSK4000 诊断）~~ **已评估并收口
-   （2026-12-01）**：`disk_quota` 仍为 `Unsupported`（三平台都无非特权的
+   （2026-12-01）**：`disk_quota` 仍为 `Unsupported`（各平台都无非特权的
    目录级硬配额，事实与判据见 [disk-quota-evaluation.md](disk-quota-evaluation.md)），
    但磁盘一档不再是「只扫描」——新增 `disk_watchdog` 能力与运行时看门狗：
    工作目录用量自适应采样（200 ms–2 s，接近限额收紧到 500 ms）、5 万条目
@@ -84,27 +84,9 @@
    capability（`Disabled` 之外拒绝）、写作用域 ACE + Low 标签不回滚、
    系统树对 ALL APPLICATION PACKAGES 默认可读、CPU rate 为节流不产生
    限值事件。
-6. macOS：sandbox-exec 已被 Apple 废弃（PoC 级边界，探针功能验证）；
-   内存/进程数限制为看门狗反应式执行（诊断明示）。替代机制已评估
-   （[macos-sandbox-alternative-evaluation.md](macos-sandbox-alternative-evaluation.md)，
-   2026-11-30）：App Sandbox 不适用、Endpoint Security 仅列需 root +
-   Apple entitlement 的 L2 预案、虚拟化归强隔离档，故**维持 Seatbelt**；
-   机制移除/语义变化由探针断言触发 fail-closed。评估派生的 L1 已落地
-   （2026-11-30）：探针每次记录机制基线（存在性/平台签名/OS 版本），并
-   同时功能验证一条进程内后备路径（pre-exec 直调 `sandbox_init` + 内联
-   SBPL，应用后以越权金丝雀自检，失败即中止），仅在 CLI 不可用时启用并
-   在诊断中标注「未经文档化」；已知约束见
-   [macos-provider.md](macos-provider.md)。
-   读路径与看门狗两项已收口（2026-12-01）。**读路径**：全量
-   `file-read` 白名单经评估不实施（清单随系统/工具链漂移，漏项即全部
-   二进制不可用），改为**定向读拒绝**——全局 `file-read*` 之后追加一条
-   凭据库 `deny`（固定 10 条：`.ssh`/`.aws`/`Library/Keychains` 等），
-   探针做正负对照功能验证、端到端有正负对照测试；`filesystem.deny_host_paths`
-   （未列出宿主路径不可达）在 macOS 上**仍 fail-closed**，能力口径不变；
-   评估见 [macos-read-path-evaluation.md](macos-read-path-evaluation.md)。
-   **看门狗**：成员集合改 kqueue `NOTE_FORK`/`NOTE_EXIT` 事件驱动、
-   内存采样按增长率自适应（3–10 ms，启动期 200 ms 内固定 3 ms）、击杀取消
-   SIGTERM 宽限期。实测进程超调 22→5 个（limit 4）、内存峰值
-   491→99–136 MiB（limit 96 MiB）；
-   仍属反应式机制，超调下界为「采样间隔 × 增长率」，能力报告保持
-   `⚠️ reactive`。
+6. **macOS：支持已整体移除（2026-12-12）。** 原 Seatbelt PoC（sandbox-exec
+   拒绝式 profile、进程内 `sandbox_init` 后备、kqueue 看门狗）连同 provider
+   crate、能力口径、CLI 选项、CI job 与三份评估文档一并删除；
+   `nsk-runtime::provider_factory` 在该平台返回显式错误，绝不降级为普通进程。
+   历史背景：sandbox-exec 早已被 Apple 标记废弃，内存/进程数只能靠反应式
+   看门狗（存在超调窗口），PoC 边界强度与维护成本不匹配，故彻底放弃。

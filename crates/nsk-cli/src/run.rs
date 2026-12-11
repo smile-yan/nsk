@@ -180,8 +180,8 @@ pub fn relax_unsupported_domains(
         dropped.push("require_cgroup".to_string());
     }
     // Host-path hiding and root remapping are namespace-only capabilities;
-    // providers with other filesystem mechanisms (Seatbelt) cannot honor
-    // them and refuse (fail-closed) — drop them explicitly here.
+    // providers with other filesystem mechanisms (e.g. AppContainer) cannot
+    // honor them and refuse (fail-closed) — drop them explicitly here.
     if !iso.mount_namespace.is_available() {
         if spec.policy.filesystem.deny_host_paths {
             spec.policy.filesystem.deny_host_paths = false;

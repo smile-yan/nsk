@@ -272,7 +272,7 @@ fn match_policy(
     )?;
     // Filesystem/network isolation is matched against the domain-level
     // mechanism fields: providers can satisfy these domains with mechanisms
-    // other than namespaces (Seatbelt on macOS, AppContainer on Windows).
+    // other than namespaces (e.g. AppContainer on Windows).
     let filesystem = check_domain(
         req_iso.isolate_filesystem,
         "filesystem",
@@ -1041,11 +1041,12 @@ mod tests {
         caps
     }
 
-    /// macOS-style capability snapshot: Seatbelt filesystem/network
-    /// isolation, usable rlimits, reactive watchdogs, no namespaces/cgroups.
-    fn macos_caps() -> PlatformCapabilities {
+    /// Capability snapshot for a provider that isolates filesystem/network at
+    /// the domain level (no namespaces, no cgroups) and can therefore only
+    /// enforce resource limits reactively.
+    fn domain_only_caps() -> PlatformCapabilities {
         let mut caps = full_caps();
-        caps.platform = nsk_core::capability::Platform::MacOS;
+        caps.platform = nsk_core::capability::Platform::Unknown;
         caps.isolation = IsolationCapabilities::unsupported();
         caps.isolation.filesystem_isolation = CapabilityStatus::Available;
         caps.isolation.network_isolation = CapabilityStatus::Available;
@@ -1063,8 +1064,8 @@ mod tests {
     }
 
     /// A policy compatible with providers that lack namespace-style process/
-    /// ipc/uts isolation (Windows, macOS): filesystem+network isolation
-    /// requested, the other domains off.
+    /// ipc/uts isolation: filesystem+network isolation requested, the other
+    /// domains off.
     fn domain_policy() -> SandboxPolicy {
         let mut policy = SandboxPolicy::minimal();
         policy.isolation = IsolationPolicy {
@@ -1128,8 +1129,8 @@ mod tests {
     }
 
     #[test]
-    fn macos_watchdog_ladder_is_used() {
-        let eff = resolve(&spec(domain_policy()), &macos_caps()).expect("resolve");
+    fn reactive_watchdog_ladder_is_used() {
+        let eff = resolve(&spec(domain_policy()), &domain_only_caps()).expect("resolve");
         let mem = eff
             .applied
             .resources
@@ -1156,15 +1157,17 @@ mod tests {
     }
 
     #[test]
-    fn macos_still_fails_closed_on_process_ipc_uts_domains() {
-        // Seatbelt provides no process/ipc/uts isolation.
-        let err = resolve(&spec(SandboxPolicy::minimal()), &macos_caps()).expect_err("must refuse");
+    fn domain_only_isolation_fails_closed_on_process_ipc_uts() {
+        // Domain-level fs/network isolation provides no process/ipc/uts
+        // isolation, so a policy requesting them must be refused.
+        let err =
+            resolve(&spec(SandboxPolicy::minimal()), &domain_only_caps()).expect_err("must refuse");
         assert!(matches!(err, SandboxError::CapabilityInsufficient { .. }));
     }
 
     #[test]
     fn no_mechanism_at_all_fails_closed() {
-        let mut caps = macos_caps();
+        let mut caps = domain_only_caps();
         caps.resources.memory_watchdog = CapabilityStatus::Unsupported;
         caps.resources.process_watchdog = CapabilityStatus::Unsupported;
         let err = resolve(&spec(domain_policy()), &caps).expect_err("must refuse");

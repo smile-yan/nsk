@@ -8,17 +8,17 @@ cargo run -p nsk-examples --example hello_sandbox
 ```
 
 > 示例命令基于 POSIX shell（`/bin/sh`）。Linux 上获得完整隔离（bubblewrap +
-> namespaces + cgroups v2）；macOS 为 Seatbelt PoC（含凭据库读拒绝）；Windows
-> 为 Job Objects 硬限 + 受限令牌 + AppContainer 文件系统/网络隔离（能力按探针
-> 结果声明）；mock Provider 无任何隔离（显式放宽后仅用于测试）。所有
-> 平台降级都显式记录在结果 diagnostics 中，绝不静默。
+> namespaces + cgroups v2）；Windows 为 Job Objects 硬限 + 受限令牌 +
+> AppContainer 文件系统/网络隔离（能力按探针结果声明）；mock Provider 无任何
+> 隔离（显式放宽后仅用于测试）。所有平台降级都显式记录在结果 diagnostics 中，
+> 绝不静默。macOS 不支持（无 Provider，工厂显式拒绝）。
 
 ## 示例目录
 
 | 示例 | 场景 | CLI 等价命令 |
 | --- | --- | --- |
 | [hello_sandbox](hello_sandbox.rs) | 首次运行：探针 → strict profile → 按平台显式降级 → 执行 → 解读 diagnostics | `nsk run --profile strict --relax-unsupported -- /bin/sh -c 'echo hello; pwd'` |
-| [resource_limits](resource_limits.rs) | 内存上限的强制与平台差异（cgroup 硬杀 / 看门狗反应式 / mock 兜底）与证据判定 | `nsk run --memory 32 -- /bin/sh -c 'x=a; while :; do x="$x$x"; done'` |
+| [resource_limits](resource_limits.rs) | 内存上限的强制与平台差异（cgroup 硬杀 / mock 兜底）与证据判定 | `nsk run --memory 32 -- /bin/sh -c 'x=a; while :; do x="$x$x"; done'` |
 | [wall_time_timeout](wall_time_timeout.rs) | 墙钟超时终止（内核监督级，任何 Provider 都有效）+ 已产出输出的保留 | `nsk run --wall-time 2 -- /bin/sh -c 'while :; do echo tick; sleep 0.2; done'` |
 | [lifecycle_events](lifecycle_events.rs) | 事件流全览（§14.4）+ 运行中取消与进程树终止 | （API-only：`subscribe` / `cancel`） |
 | [batch_scheduler](batch_scheduler.rs) | 有界并发批量执行（FIFO + 全局并发预算）+ 调度统计 | （API-only：`nsk_scheduler::Scheduler`） |
@@ -30,9 +30,6 @@ cargo run -p nsk-examples --example hello_sandbox
 
 - **Linux**：strict profile 原样接受；`resource_limits` 由 cgroup v2 硬杀，
   `oom_events` 给出确认证据，状态 `MemoryLimitExceeded`；
-- **macOS**：mount namespace 不可用 → host-path 隐藏 / 根重映射被显式丢弃，
-  文件系统隔离由 Seatbelt 承担；内存为看门狗反应式（有超调窗口，diagnostics
-  明示），可能以 `MemoryLimitExceeded` 或兜底 `TimeLimitExceeded` 收场；
 - **Windows**：请求 fs/network 隔离时沙盒真的跑在 AppContainer 里（工作区可写、
   作用域外写被拒、无网络外联）；内存/进程数由 Job Object 硬限，超限经完成端口
   内核事件确定性判定为 `MemoryLimitExceeded` / `ProcessLimitExceeded`；无根

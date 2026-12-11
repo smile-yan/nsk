@@ -5,9 +5,9 @@
 //! Starts from the `strict` profile, probes the host, drops exactly the
 //! isolation domains the platform provider cannot honor (the API-level
 //! equivalent of the CLI's `--relax-unsupported`), and executes. On Linux
-//! this runs fully isolated (namespaces + cgroups); on macOS the Seatbelt
-//! PoC covers what it can; every drop is announced here and recorded in
-//! the result diagnostics — never silent.
+//! this runs fully isolated (namespaces + cgroups); other platforms cover
+//! what their provider actually offers; every drop is announced here and
+//! recorded in the result diagnostics — never silent.
 
 use nsk_core::capability::CapabilityStatus;
 use nsk_core::policy::SandboxPolicy;
@@ -16,8 +16,8 @@ use nsk_runtime::{SandboxRuntime, SandboxRuntimeBuilder, create_default_provider
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // 1. Platform default provider: Linux bubblewrap/cgroups, macOS
-    //    Seatbelt PoC, Windows Job Objects MVP.
+    // 1. Platform default provider: Linux bubblewrap/cgroups, Windows
+    //    Job Objects MVP.
     let provider = create_default_provider()?;
     let caps = provider.probe().await?;
     println!("provider: {}", provider.name());
@@ -85,8 +85,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     if !iso.mount_namespace.is_available() {
         // Host-path hiding and root remapping are namespace-only mechanisms;
-        // providers with a different filesystem mechanism (Seatbelt) would
-        // fail-closed on them, so drop them explicitly here.
+        // providers with a different filesystem mechanism (e.g. AppContainer)
+        // would fail-closed on them, so drop them explicitly here.
         spec.policy.filesystem.deny_host_paths = false;
         spec.policy.filesystem.isolate_root = false;
         dropped.push("deny_host_paths");

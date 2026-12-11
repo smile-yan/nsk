@@ -299,7 +299,6 @@ dependencies = [
  "nsk-policy",
  "nsk-provider",
  "nsk-provider-linux",
- "nsk-provider-macos",
  "nsk-provider-windows",
  "nsk-runtime",
  "nsk-workspace",
@@ -376,24 +375,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "nsk-provider-macos"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "libc",
- "nsk-core",
- "nsk-policy",
- "nsk-provider",
- "nsk-resource",
- "nsk-runtime",
- "nsk-supervisor",
- "nsk-workspace",
- "tempfile",
- "tokio",
- "tracing",
-]
-
-[[package]]
 name = "nsk-provider-windows"
 version = "0.1.0"
 dependencies = [
@@ -430,7 +411,6 @@ dependencies = [
  "nsk-policy",
  "nsk-provider",
  "nsk-provider-linux",
- "nsk-provider-macos",
  "nsk-provider-windows",
  "nsk-supervisor",
  "nsk-workspace",

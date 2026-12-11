@@ -181,18 +181,10 @@ pub fn spawn(
     spec: ProcessSpec,
     config: SupervisorConfig,
 ) -> Result<SupervisedProcess, SandboxError> {
-    let (mut cmd, inline_reason) = crate::process::build_command_diag(&spec)?;
-    let spawned = cmd.spawn();
-    // Drain the pre-exec diagnostic channel (macOS inline Seatbelt): the child
-    // has exec'd (immediate EOF) or died (reason + EOF), so this cannot block.
-    let reason = inline_reason.and_then(crate::inline_sandbox::InlineReason::after_spawn);
-    let mut child = spawned.map_err(|e| {
-        let detail = match reason {
-            Some(text) => format!(": {text}"),
-            None => String::new(),
-        };
-        SandboxError::Spawn(format!("{}: {e}{detail}", spec.display_command()))
-    })?;
+    let mut cmd = crate::process::build_command(&spec)?;
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| SandboxError::Spawn(format!("{}: {e}", spec.display_command())))?;
     let pid = child.id().unwrap_or(0);
 
     let stdout = child

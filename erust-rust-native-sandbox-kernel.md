@@ -4,6 +4,8 @@
 
 项目定位：独立的操作系统级受限程序执行内核
 
+> ⚠️ **状态更新（2026-12-12）**：macOS 支持已整体移除——provider crate、supervisor 看门狗、进程内 Seatbelt 后备、CLI 选项、CI job 与三份 macOS 评估文档均已删除；`nsk-runtime::provider_factory` 在 macOS 主机上显式拒绝（fail-closed，无回退）。本文档中 macOS 相关章节仅作为**历史设计记录**保留，当前平台范围为 **Linux / Windows**，进度与口径以 [docs/development-plan.md](docs/development-plan.md) 为准。
+
 > ## 📌 开发进度（2026-12-01 更新）
 >
 > **Phase 0–18 已实现并通过 383 项自动化测试（macOS 主机实测；Windows 主机另含仅 Windows 编译的单测与 5 项 AppContainer 套件）；Windows / macOS Provider 已完成（Phase 15/16），运行时验收由对应平台 CI 执行；Phase 17/18 为里程碑之后的工程与能力收口（可运行示例集、跨进程控制面、磁盘用量档）。当前进度以 [docs/development-plan.md](docs/development-plan.md) 为准。**

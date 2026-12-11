@@ -15,6 +15,8 @@ use crate::diagnostic::Diagnostic;
 #[derive(Default)]
 pub enum Platform {
     Linux,
+    /// macOS hosts are still *detected* so the provider factory can refuse
+    /// them explicitly — there is no macOS provider and no fallback.
     MacOS,
     Windows,
     #[default]
@@ -84,7 +86,7 @@ pub struct ToolInfo {
 /// Namespace fields describe the *specific* namespace mechanisms (honest
 /// per-mechanism detail); the domain fields describe whether the platform can
 /// isolate the *domain* at all, by any mechanism (mount namespaces on Linux,
-/// Seatbelt profiles on macOS, AppContainer on Windows). The Policy Engine
+/// AppContainer on Windows). The Policy Engine
 /// matches isolation requests against the domain fields (§6.3): a policy asks
 /// "can the filesystem be isolated?", not "is there a mount namespace?".
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -95,12 +97,11 @@ pub struct IsolationCapabilities {
     pub network_namespace: CapabilityStatus,
     pub ipc_namespace: CapabilityStatus,
     pub uts_namespace: CapabilityStatus,
-    /// Filesystem isolation via any mechanism (mount namespace, Seatbelt,
-    /// AppContainer ACLs).
+    /// Filesystem isolation via any mechanism (mount namespace, AppContainer
+    /// ACLs).
     #[serde(default)]
     pub filesystem_isolation: CapabilityStatus,
-    /// Network isolation via any mechanism (network namespace, Seatbelt
-    /// network denies, AppContainer).
+    /// Network isolation via any mechanism (network namespace, AppContainer).
     #[serde(default)]
     pub network_isolation: CapabilityStatus,
     /// External isolation launcher used by the provider.
@@ -122,13 +123,12 @@ pub struct ResourceCapabilities {
     /// rlimit-based enforcement for the reliable rlimits
     /// (RLIMIT_NOFILE / FSIZE / CPU).
     pub rlimits: CapabilityStatus,
-    /// RLIMIT_AS usable to enforce memory limits (Linux: yes; macOS returns
-    /// EINVAL and does not enforce it; Windows: no rlimits at all).
+    /// RLIMIT_AS usable to enforce memory limits (Unix: yes, where the kernel
+    /// enforces it; Windows: no rlimits at all).
     #[serde(default)]
     pub rlimit_address_space: CapabilityStatus,
-    /// RLIMIT_NPROC usable to enforce per-sandbox process limits (Linux:
-    /// degraded per-user semantics; macOS: per-user count includes unrelated
-    /// processes and is unusable; Windows: no rlimits).
+    /// RLIMIT_NPROC usable to enforce per-sandbox process limits (Unix:
+    /// degraded per-user semantics; Windows: no rlimits).
     #[serde(default)]
     pub rlimit_processes: CapabilityStatus,
     /// Windows Job Objects: preventive per-process-tree memory, CPU-rate,
@@ -136,11 +136,11 @@ pub struct ResourceCapabilities {
     #[serde(default)]
     pub job_objects: CapabilityStatus,
     /// Reactive memory enforcement: poll per-process usage and kill on
-    /// exceed (macOS PoC; has an overshoot window by design).
+    /// exceed (reactive by construction; has an overshoot window by design).
     #[serde(default)]
     pub memory_watchdog: CapabilityStatus,
     /// Reactive process-count enforcement: poll the sandbox process group
-    /// size and kill on exceed (macOS PoC; has an overshoot window).
+    /// size and kill on exceed (reactive; has an overshoot window).
     #[serde(default)]
     pub process_watchdog: CapabilityStatus,
     /// Reliable whole-process-tree termination.
@@ -291,9 +291,9 @@ mod tests {
 
     #[test]
     fn unimplemented_reports_are_honest() {
-        let caps = PlatformCapabilities::unimplemented(Platform::MacOS, "macOS provider pending");
+        let caps = PlatformCapabilities::unimplemented(Platform::Unknown, "provider pending");
         assert_eq!(caps.isolation.user_namespace, CapabilityStatus::Unsupported);
-        assert_eq!(caps.platform, Platform::MacOS);
+        assert_eq!(caps.platform, Platform::Unknown);
         assert_eq!(caps.diagnostics.len(), 1);
     }
 

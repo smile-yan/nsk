@@ -83,6 +83,10 @@
 
 ## 二、macOS Provider 后续方向
 
+> ❌ **本节已作废（2026-12-12）**：macOS 支持整体移除，下列条目不再执行，
+> 保留为历史记录。当前平台范围见 [README.md](README.md) 与
+> [docs/development-plan.md](docs/development-plan.md)。
+
 来源:[docs/macos-provider.md](docs/macos-provider.md)「后续方向」、
 [docs/development-plan.md](docs/development-plan.md) 已知差异第 6 条。
 
@@ -295,7 +299,7 @@
       (内存为预防式拒绝、进程数为拒绝创建),不需要运行中击杀;若将来引入
       CPU 时间预算,可用 `JOB_OBJECT_CPU_RATE_CONTROL_NOTIFY` 事件化后按
       同一通道处理。
-- [ ] **macOS L1.5:自 re-exec 单线程引导**:`sandbox_init` 非
+- [ ] ~~**macOS L1.5:自 re-exec 单线程引导**~~（随 macOS 支持移除作废，2026-12-12）:`sandbox_init` 非
       async-signal-safe,现挂在 fork 后、exec 前的多线程子副本里(钩子不分配,
       但库内部会分配)。若该风险被现实触发,正确解法是先 re-exec 一个
       单线程引导进程、在其中 `sandbox_init` 后再 `exec` 目标,而非加重

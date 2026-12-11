@@ -62,20 +62,6 @@ jobs:
         env:
           NSK_STRESS_ITERS: 200
 
-  macos-tests:
-    name: tests (macOS, Seatbelt acceptance)
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      # The Linux provider must at least compile on macOS hosts; the probe
-      # reports honestly instead of pretending. The macOS provider runs its
-      # full Seatbelt acceptance suite here.
-      - run: cargo test --workspace
-      - run: cargo test -p nsk-provider-macos --test isolation_macos -- --test-threads=1
-      - run: cargo build -p nsk-cli
-
   windows-tests:
     name: tests (windows, Job Objects + AppContainer)
     runs-on: windows-latest

@@ -2,7 +2,7 @@
 
 **对应待办：** to-do.md 第四节「磁盘硬配额」；
 **设计书：** §7.4（限值证据）、§6.4（机制阶梯）。
-**结论先行：** 范围内三平台都**没有**非特权、按目录的硬配额机制。因此
+**结论先行：** 支持的平台（Linux / Windows）都**没有**非特权、按目录的硬配额机制。因此
 `disk_quota` 继续如实上报 `Unsupported`，同时把「磁盘」一档落地为**运行时
 工作目录用量看门狗**（反应式，新增能力 `disk_watchdog = Available`），并把
 超限判定改成**证据驱动**（`disk_limit_hits` → `DiskLimitExceeded`）。
@@ -44,16 +44,6 @@
 
 结论：按目录硬配额需要「每沙盒一个卷」这类部署改造（VHD/卷挂载 + 配额），
 超出进程级沙盒库的范围。
-
-### macOS
-
-| 机制 | 能否满足 | 原因 |
-| --- | --- | --- |
-| **APFS 卷配额/预留** | ❌ | 卷粒度：`diskutil apfs addVolume … -quota`，需 root 且要独立卷；无法对已有卷里的子目录设配额 |
-| Seatbelt（sandbox-exec） | ❌ | 只有 file-read/write 等访问规则，没有容量规则 |
-| `RLIMIT_FSIZE` | ⚠️ 部分 | 同 Linux：单文件上限，非目录粒度 |
-
-结论：同 Windows，硬配额属于「卷编排」，不是 API 能做的事。
 
 ## 3. 决定
 
@@ -101,8 +91,7 @@
 1. **部署侧 project quota**（Linux）：宿主预先以 `prjquota` 挂载，并把工作目录
    基座分配给一个 project id；库只负责在限额变化时写配额——需要一次 root
    配置，之后沙盒本身仍非特权。
-2. **每沙盒专用卷**（Windows VHD / macOS APFS 卷）：workspace 挂成一个有配额的
-   卷；代价是创建/销毁卷的开销与权限。
+2. **每沙盒专用卷**（如 Windows VHD）：workspace 挂成一个有配额的卷；代价是创建/销毁卷的开销与权限。
 3. **可插入的配额后端**：把 `disk_quota` 变成 `Provider` 可实现的 trait 方法，
    由部署方注入（当前不做：没有真实后端可验证，写了也只是空壳）。
 

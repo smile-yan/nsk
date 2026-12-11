@@ -72,8 +72,8 @@ mod tests {
 
     #[tokio::test]
     async fn linux_provider_report_succeeds_even_off_linux() {
-        // The Linux probe is honest on every host; on macOS it reports
-        // missing bwrap rather than pretending.
+        // The Linux probe is honest on every host; on non-Linux hosts it
+        // reports missing bwrap rather than pretending.
         let provider: Arc<dyn SandboxProvider> = Arc::new(nsk_provider_linux::LinuxProvider::new(
             nsk_provider_linux::LinuxProviderConfig::default(),
         ));

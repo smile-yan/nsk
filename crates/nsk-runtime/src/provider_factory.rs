@@ -10,8 +10,9 @@ use nsk_provider::traits::SandboxProvider;
 /// Create the default provider for the current platform.
 ///
 /// * Linux → `LinuxProvider` (bubblewrap + namespaces + cgroups v2)
-/// * macOS → `MacOSProvider` (fail-closed stub in phase 1)
 /// * Windows → `WindowsProvider` (fail-closed stub in phase 1)
+/// * macOS → refused: macOS support was removed, and there is deliberately no
+///   fallback (running without the requested boundary is never acceptable).
 pub fn create_default_provider() -> Result<Arc<dyn SandboxProvider>, SandboxError> {
     provider_for_platform(Platform::current())
 }
@@ -22,7 +23,10 @@ pub fn provider_for_platform(platform: Platform) -> Result<Arc<dyn SandboxProvid
         Platform::Linux => Ok(Arc::new(nsk_provider_linux::LinuxProvider::new(
             nsk_provider_linux::LinuxProviderConfig::default(),
         ))),
-        Platform::MacOS => Ok(Arc::new(nsk_provider_macos::MacOSProvider::new())),
+        Platform::MacOS => Err(SandboxError::Provider {
+            provider: "factory".into(),
+            message: "macOS is not supported: the macOS provider was removed".into(),
+        }),
         Platform::Windows => Ok(Arc::new(nsk_provider_windows::WindowsProvider::new())),
         Platform::Unknown => Err(SandboxError::Provider {
             provider: "factory".into(),
@@ -42,12 +46,12 @@ mod tests {
 
     #[test]
     fn default_provider_matches_platform() {
-        let p = create_default_provider().expect("provider");
+        let provider = create_default_provider();
         match Platform::current() {
-            Platform::Linux => assert_eq!(p.name(), "linux"),
-            Platform::MacOS => assert_eq!(p.name(), "macos"),
-            Platform::Windows => assert_eq!(p.name(), "windows"),
-            Platform::Unknown => panic!("unexpected unknown platform"),
+            Platform::Linux => assert_eq!(provider.expect("provider").name(), "linux"),
+            Platform::Windows => assert_eq!(provider.expect("provider").name(), "windows"),
+            // macOS support was removed: the factory must refuse, not degrade.
+            Platform::MacOS | Platform::Unknown => assert!(provider.is_err()),
         }
     }
 }

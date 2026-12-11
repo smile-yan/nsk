@@ -385,7 +385,7 @@ mod tests {
         let stale = manager.find_stale_workspaces().expect("scan");
         assert_eq!(stale.len(), 1);
         // find_stale_workspaces lists directory entries as-is (non-canonical)
-        // on macOS (/var -> /private/var); compare canonicalized.
+        // when the temp dir is behind a symlink; compare canonicalized.
         assert_eq!(
             std::fs::canonicalize(&stale[0]).unwrap(),
             ws.root,

@@ -16,7 +16,7 @@
 //! ## Why a mailbox instead of a daemon
 //!
 //! A cancel must be executed by the process that owns the process tree: it
-//! holds the supervisor, the job object / cgroup / Seatbelt profile and the
+//! holds the supervisor, the job object / cgroup and the
 //! only authoritative view of the child. A central daemon would therefore
 //! have to delegate right back to the owner (its `kill` would race the
 //! owner's own cleanup and could not distinguish "cancel" from "crash"),
