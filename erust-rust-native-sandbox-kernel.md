@@ -8,7 +8,7 @@
 
 > ## 📌 开发进度（2026-12-01 更新）
 >
-> **Phase 0–18 已实现并通过 383 项自动化测试（macOS 主机实测；Windows 主机另含仅 Windows 编译的单测与 5 项 AppContainer 套件）；Windows / macOS Provider 已完成（Phase 15/16），运行时验收由对应平台 CI 执行；Phase 17/18 为里程碑之后的工程与能力收口（可运行示例集、跨进程控制面、磁盘用量档）。当前进度以 [docs/development-plan.md](docs/development-plan.md) 为准。**
+> **Phase 0–18 已实现并通过 383 项自动化测试（Linux / Windows 主机实测；Linux 特定路径在开发机上完成编译验证 + 单元测试，运行时验收由对应平台 CI 执行）；Provider 覆盖 Linux（Phase 6/10）与 Windows（Phase 15），其中 macOS Provider（Phase 16）已于 2026-12-12 随 macOS 支持整体撤回；Phase 17/18 为里程碑之后的工程与能力收口（可运行示例集、跨进程控制面、磁盘用量档）。当前进度以 [docs/development-plan.md](docs/development-plan.md) 为准。**
 >
 > ### 交付总览
 >
@@ -17,8 +17,8 @@
 > | Cargo Workspace | 12 个内核 crate，~28,300 行 Rust（含单元/集成测试）；另有 `examples/`（`nsk-examples`，workspace 成员，不计入内核 12 crate）约 600 行示例 |
 > | 自动化测试 | 383 项（单元 / 集成 / 安全 / 恢复 / 跨进程控制 / 磁盘看门狗；含 6 项 `#[ignore]` 压力与长探针用例，另行 `--ignored` 运行；平台验收用例按探针结果在无对应机制的主机上自动跳过） |
 > | 代码质量 | `cargo clippy --workspace --all-targets -- -D warnings` 零告警；`cargo fmt --check` 通过 |
-> | CI | GitHub Actions：Linux 全量隔离 / seccomp / 有界压力验收（安装 bubblewrap）+ macOS Seatbelt 验收 + Windows Job Objects / AppContainer 验收 + fmt + clippy |
-> | 文档 | README + docs/（架构、安全模型、策略、生命周期、Linux/Windows/macOS Provider、跨进程运行注册表、磁盘限额评估、macOS 沙箱后继方案与读路径评估、测试体系、开发计划） |
+> | CI | GitHub Actions：Linux 全量隔离 / seccomp / 有界压力验收（安装 bubblewrap）+ Windows Job Objects / AppContainer 验收 + fmt + clippy（原 macOS Seatbelt job 已随 macOS 支持移除） |
+> | 文档 | README + docs/（架构、安全模型、策略、生命周期、Linux/Windows Provider、跨进程运行注册表、磁盘限额评估、测试体系、开发计划；原 macOS Provider 文档与两篇 macOS 评估文档已删除） |
 >
 > ### Phase 完成状态（§18.1 对照）
 >
@@ -40,11 +40,11 @@
 > | 13 | CLI（doctor / capabilities / run / ps / cancel / inspect / cleanup） | ✅ 完成 |
 > | 14 | Stability & Security（安全 / 压力 / 恢复测试矩阵） | ✅ 完成* |
 > | 15 | Windows Provider | ✅ 完成（Job Objects + 受限令牌 spawn + AppContainer fs/network 隔离 + 完成端口限值事件判定，windows CI 运行时验收） |
-> | 16 | macOS Provider | ✅ 完成（Seatbelt PoC + 看门狗，macOS 本机 + CI 验收） |
+> | 16 | macOS Provider | ❌ 已撤回（2026-12-12 随 macOS 支持整体移除；曾交付 Seatbelt PoC + 看门狗） |
 > | 17 | 使用示例集（文档 / 开发体验） | ✅ 完成（`nsk-examples`：6 个可运行单文件场景 + 示例 README，随 CI 编译与 clippy 检查） |
 > | 18 | 跨进程控制面 + 磁盘用量档 | ✅ 完成（运行注册表 + 取消信箱：`nsk ps` / `nsk inspect --id` / `nsk cancel`；磁盘经评估无硬配额，落地为运行时用量看门狗 + `disk_limit_hits` 证据判定） |
 >
-> \* Linux 特定运行时路径（bwrap / cgroups / seccomp）在本开发机（macOS arm64）上完成**编译验证 + 单元测试**；**运行时隔离验收由 Linux CI 执行并通过**（CI 安装 bubblewrap，运行 §20.2 隔离/资源/安全测试、§10.8 seccomp 运行时验证与有界压力测试；2026-11-21 起全绿）。
+> \* Linux 特定运行时路径（bwrap / cgroups / seccomp）在开发机（macOS arm64，仅作编译宿主、不参与运行时验收）上完成**编译验证 + 单元测试**；**运行时隔离验收由 Linux CI 执行并通过**（CI 安装 bubblewrap，运行 §20.2 隔离/资源/安全测试、§10.8 seccomp 运行时验证与有界压力测试；2026-11-21 起全绿）。
 >
 > ### 与设计书的实现偏差（均为有意决策，详见 docs/development-plan.md）
 >
@@ -75,7 +75,7 @@
 > cargo run -p nsk-cli -- run --profile strict -- /bin/sh -c 'echo hello'
 > ```
 >
-> 里程碑对照（§19）：M1–M12 全部达成（M5/M6/M8/M10 的运行时验收由 Linux CI 执行，M11 由 windows CI、M12 由 macOS 本机 + CI）。Phase 17/18 为里程碑之后追加的工程与能力收口项，不改变 §19 的里程碑定义。
+> 里程碑对照（§19）：M1–M11 全部达成（M5/M6/M8/M10 的运行时验收由 Linux CI 执行，M11 由 windows CI）；M12（macOS Provider PoC）已于 2026-12-12 随 macOS 支持撤回。Phase 17/18 为里程碑之后追加的工程与能力收口项，不改变 §19 的里程碑定义。
 
 ---
 
@@ -153,7 +153,7 @@
 
 - Linux：Namespaces、cgroups、seccomp、rlimits。
 - Windows：Job Objects、Restricted Token、AppContainer 等。
-- macOS：经过验证的系统隔离机制。
+- ~~macOS：经过验证的系统隔离机制。~~（2026-12-12 移除：当前无 macOS Provider）
 
 内核负责协调这些机制，而不是重新实现操作系统。
 
@@ -255,9 +255,7 @@ Namespaces / cgroups / seccomp
 
 Job / Token / AppContainer
 
-**macOS Provider**
-
-Validated OS isolation mechanisms
+**macOS Provider**（2026-12-12 已移除）
 
 **Operating System**
 
@@ -864,7 +862,7 @@ Linux 应以 cgroup 作为主要进程集合管理机制，Process Group 作为�
 
 Windows 应以 Job Object 为主要进程集合管理机制。
 
-macOS 应根据实际验证过的机制实现进程集合管理。
+~~macOS 应根据实际验证过的机制实现进程集合管理。~~（2026-12-12 随 macOS 支持移除）
 
 ## **8.5 输出采集**
 
@@ -1312,7 +1310,9 @@ Job Objects 不提供完整的文件系统和网络隔离。
 
 # **十二、macOS Provider 设计**
 
-**macOS Provider 暂不进入第一阶段正式开发。**
+> ⚠️ **本章为历史设计记录，已于 2026-12-12 作废**：macOS 支持整体移除——`nsk-provider-macos` crate、supervisor 看门狗、进程内 Seatbelt 后备、CLI 选项、CI job 与三份 macOS 评估文档均已删除，`provider_factory` 在 macOS 主机显式拒绝（fail-closed，无回退）。以下内容仅作存档，**不代表当前实现**；当前平台范围为 Linux / Windows。
+
+**macOS Provider 暂不进入第一阶段正式开发。**（历史结论；现已整体移除）
 
 ## **12.1 设计目标**
 
@@ -1370,7 +1370,7 @@ nsk/
 │   ├── lifecycle.md
 │   ├── linux-provider.md
 │   ├── windows-provider.md
-│   ├── macos-provider.md
+│   ├── macos-provider.md          # 已删除（2026-12-12）
 │   ├── testing.md
 │   └── development-plan.md
 │
@@ -1474,13 +1474,8 @@ nsk/
 │   │       ├── token.rs
 │   │       └── appcontainer.rs
 │   │
-│   ├── nsk-provider-macos/
-│   │   ├── Cargo.toml
-│   │   └── src/
-│   │       ├── lib.rs
-│   │       ├── provider.rs
-│   │       ├── probe.rs
-│   │       └── isolation.rs
+│   ├── nsk-provider-macos/        # 已删除（2026-12-12，整个子树）
+│   │   # Cargo.toml 与 src/{lib,provider,probe,isolation}.rs 随 crate 一并删除
 │   │
 │   ├── nsk-scheduler/
 │   │   ├── Cargo.toml
@@ -1548,7 +1543,7 @@ members = [
     "crates/nsk-provider",
     "crates/nsk-provider-linux",
     "crates/nsk-provider-windows",
-    "crates/nsk-provider-macos",
+    # "crates/nsk-provider-macos",   # 已删除（2026-12-12）
     "crates/nsk-scheduler",
     "crates/nsk-cli",
 ]
@@ -2209,7 +2204,9 @@ Test System
 
 **交付：Windows Provider PoC / MVP，取决于安全机制验证结果。**
 
-### **Phase 16 — macOS Provider**
+### **Phase 16 — macOS Provider**（❌ 2026-12-12 已撤回）
+
+> 已随 macOS 支持整体移除：provider crate、看门狗、内联 Seatbelt 后备、CLI 选项、CI job 与相关文档均删除。以下为历史交付记录，不再执行。
 
 预计 5～10 个工作日，初步估算
 
@@ -2261,7 +2258,7 @@ Test System
 | Sprint 10  | CLI + Security          | 测试工具及安全验证               |
 | Sprint 11  | Stability               | 稳定性及回归测试                |
 | Sprint 12+ | Windows                 | Windows Provider        |
-| Sprint 13+ | macOS                   | macOS Provider          |
+| ~~Sprint 13+~~ | ~~macOS~~                   | ~~macOS Provider~~（2026-12-12 已撤回） |
 | Sprint 14+ | 示例与开发体验（追加）            | `nsk-examples` + 示例文档   |
 | Sprint 15+ | 跨进程控制面 + 磁盘档（追加）       | 注册表/取消信箱 + 用量看门狗       |
 
@@ -2408,6 +2405,8 @@ cgroups v2 资源控制及监控完成。
 
 # **二十二、项目最终架构**
 
+> ⚠️ 下图导出于 2026-12-12 之前，其中 `macOS Provider` / `macOS OS` 节点已随 macOS 支持移除，仅作历史存档。
+
 \#chatgpt-mermaid-\_r_abk\_{font-family:-apple-system-body,ui-sans-serif,-apple-system,system-ui,"Segoe UI",Helvetica,"Apple Color Emoji",Arial,sans-serif,"Segoe UI Emoji","Segoe UI Symbol";font-size:16px;fill:rgb(13, 13, 13);}@keyframes edge-animation-frame{from{stroke-dashoffset:0;}}@keyframes dash{to{stroke-dashoffset:0;}}#chatgpt-mermaid-\_r_abk\_ .edge-animation-slow{stroke-dasharray:9,5!important;stroke-dashoffset:900;animation:dash 50s linear infinite;stroke-linecap:round;}#chatgpt-mermaid-\_r_abk\_ .edge-animation-fast{stroke-dasharray:9,5!important;stroke-dashoffset:900;animation:dash 20s linear infinite;stroke-linecap:round;}#chatgpt-mermaid-\_r_abk\_ .error-icon{fill:rgb(243, 243, 243);}#chatgpt-mermaid-\_r_abk\_ .error-text{fill:rgb(13, 13, 13);stroke:rgb(13, 13, 13);}#chatgpt-mermaid-\_r_abk\_ .edge-thickness-normal{stroke-width:1px;}#chatgpt-mermaid-\_r_abk\_ .edge-thickness-thick{stroke-width:3.5px;}#chatgpt-mermaid-\_r_abk\_ .edge-pattern-solid{stroke-dasharray:0;}#chatgpt-mermaid-\_r_abk\_ .edge-thickness-invisible{stroke-width:0;fill:none;}#chatgpt-mermaid-\_r_abk\_ .edge-pattern-dashed{stroke-dasharray:3;}#chatgpt-mermaid-\_r_abk\_ .edge-pattern-dotted{stroke-dasharray:2;}#chatgpt-mermaid-\_r_abk\_ .marker{fill:rgb(143, 143, 143);stroke:rgb(143, 143, 143);}#chatgpt-mermaid-\_r_abk\_ .marker.cross{stroke:rgb(143, 143, 143);}#chatgpt-mermaid-\_r_abk\_ svg{font-family:-apple-system-body,ui-sans-serif,-apple-system,system-ui,"Segoe UI",Helvetica,"Apple Color Emoji",Arial,sans-serif,"Segoe UI Emoji","Segoe UI Symbol";font-size:16px;}#chatgpt-mermaid-\_r_abk\_ p{margin:0;}#chatgpt-mermaid-\_r_abk\_ .label{font-family:-apple-system-body,ui-sans-serif,-apple-system,system-ui,"Segoe UI",Helvetica,"Apple Color Emoji",Arial,sans-serif,"Segoe UI Emoji","Segoe UI Symbol";color:rgb(13, 13, 13);}#chatgpt-mermaid-\_r_abk\_ .cluster-label text{fill:rgb(13, 13, 13);}#chatgpt-mermaid-\_r_abk\_ .cluster-label span{color:rgb(13, 13, 13);}#chatgpt-mermaid-\_r_abk\_ .cluster-label span p{background-color:transparent;}#chatgpt-mermaid-\_r_abk\_ .label text,#chatgpt-mermaid-\_r_abk\_ span{fill:rgb(13, 13, 13);color:rgb(13, 13, 13);}#chatgpt-mermaid-\_r_abk\_ .node rect,#chatgpt-mermaid-\_r_abk\_ .node circle,#chatgpt-mermaid-\_r_abk\_ .node ellipse,#chatgpt-mermaid-\_r_abk\_ .node polygon,#chatgpt-mermaid-\_r_abk\_ .node path{fill:rgb(222, 234, 251);stroke:rgb(83, 154, 248);stroke-width:1px;}#chatgpt-mermaid-\_r_abk\_ .rough-node .label text,#chatgpt-mermaid-\_r_abk\_ .node .label text,#chatgpt-mermaid-\_r_abk\_ .image-shape .label,#chatgpt-mermaid-\_r_abk\_ .icon-shape .label{text-anchor:middle;}#chatgpt-mermaid-\_r_abk\_ .node .katex path{fill:#000;stroke:#000;stroke-width:1px;}#chatgpt-mermaid-\_r_abk\_ .rough-node .label,#chatgpt-mermaid-\_r_abk\_ .node .label,#chatgpt-mermaid-\_r_abk\_ .image-shape .label,#chatgpt-mermaid-\_r_abk\_ .icon-shape .label{text-align:center;}#chatgpt-mermaid-\_r_abk\_ .node.clickable{cursor:pointer;}#chatgpt-mermaid-\_r_abk\_ .root .anchor path{fill:rgb(143, 143, 143)!important;stroke-width:0;stroke:rgb(143, 143, 143);}#chatgpt-mermaid-\_r_abk\_ .arrowheadPath{fill:rgb(143, 143, 143);}#chatgpt-mermaid-\_r_abk\_ .edgePath .path{stroke:rgb(143, 143, 143);stroke-width:1px;}#chatgpt-mermaid-\_r_abk\_ .flowchart-link{stroke:rgb(143, 143, 143);fill:none;}#chatgpt-mermaid-\_r_abk\_ .edgeLabel{background-color:rgb(252, 252, 252);text-align:center;}#chatgpt-mermaid-\_r_abk\_ .edgeLabel p{background-color:rgb(252, 252, 252);}#chatgpt-mermaid-\_r_abk\_ .edgeLabel rect{opacity:0.5;background-color:rgb(252, 252, 252);fill:rgb(252, 252, 252);}#chatgpt-mermaid-\_r_abk\_ .labelBkg{background-color:rgba(252, 252, 252, 0.5);}#chatgpt-mermaid-\_r_abk\_ .cluster rect{fill:rgb(243, 243, 243);stroke:rgba(0, 0, 0, 0.1);stroke-width:1px;}#chatgpt-mermaid-\_r_abk\_ .cluster text{fill:rgb(13, 13, 13);}#chatgpt-mermaid-\_r_abk\_ .cluster span{color:rgb(13, 13, 13);}#chatgpt-mermaid-\_r_abk\_ div.mermaidTooltip{position:absolute;text-align:center;max-width:200px;padding:2px;font-family:-apple-system-body,ui-sans-serif,-apple-system,system-ui,"Segoe UI",Helvetica,"Apple Color Emoji",Arial,sans-serif,"Segoe UI Emoji","Segoe UI Symbol";font-size:12px;background:rgb(243, 243, 243);border:1px solid rgba(0, 0, 0, 0.1);border-radius:2px;pointer-events:none;z-index:100;}#chatgpt-mermaid-\_r_abk\_ .flowchartTitleText{text-anchor:middle;font-size:18px;fill:rgb(13, 13, 13);}#chatgpt-mermaid-\_r_abk\_ rect.text{fill:none;stroke-width:0;}#chatgpt-mermaid-\_r_abk\_ .icon-shape,#chatgpt-mermaid-\_r_abk\_ .image-shape{background-color:rgb(252, 252, 252);text-align:center;}#chatgpt-mermaid-\_r_abk\_ .icon-shape p,#chatgpt-mermaid-\_r_abk\_ .image-shape p{background-color:rgb(252, 252, 252);padding:2px;}#chatgpt-mermaid-\_r_abk\_ .icon-shape .label rect,#chatgpt-mermaid-\_r_abk\_ .image-shape .label rect{opacity:0.5;background-color:rgb(252, 252, 252);fill:rgb(252, 252, 252);}#chatgpt-mermaid-\_r_abk\_ .label-icon{display:inline-block;height:1em;overflow:visible;vertical-align:-0.125em;}#chatgpt-mermaid-\_r_abk\_ .node .label-icon path{fill:currentColor;stroke:revert;stroke-width:revert;}#chatgpt-mermaid-\_r_abk\_ .node .neo-node{stroke:rgb(83, 154, 248);}#chatgpt-mermaid-\_r_abk\_ [data-look="neo"].node rect,#chatgpt-mermaid-\_r_abk\_ [data-look="neo"].cluster rect,#chatgpt-mermaid-\_r_abk\_ [data-look="neo"].node polygon{stroke:url(#chatgpt-mermaid-\_r_abk\_-gradient);filter:drop-shadow( 1px 2px 2px rgba(185,185,185,1));}#chatgpt-mermaid-\_r_abk\_ [data-look="neo"].swimlane.cluster rect{filter:none;}#chatgpt-mermaid-\_r_abk\_ [data-look="neo"].node path{stroke:url(#chatgpt-mermaid-\_r_abk\_-gradient);stroke-width:1px;}#chatgpt-mermaid-\_r_abk\_ [data-look="neo"].node .outer-path{filter:drop-shadow( 1px 2px 2px rgba(185,185,185,1));}#chatgpt-mermaid-\_r_abk\_ [data-look="neo"].node .neo-line path{stroke:rgb(83, 154, 248);filter:none;}#chatgpt-mermaid-\_r_abk\_ [data-look="neo"].node circle{stroke:url(#chatgpt-mermaid-\_r_abk\_-gradient);filter:drop-shadow( 1px 2px 2px rgba(185,185,185,1));}#chatgpt-mermaid-\_r_abk\_ [data-look="neo"].node circle .state-start{fill:#000000;}#chatgpt-mermaid-\_r_abk\_ [data-look="neo"].icon-shape .icon{fill:url(#chatgpt-mermaid-\_r_abk\_-gradient);filter:drop-shadow( 1px 2px 2px rgba(185,185,185,1));}#chatgpt-mermaid-\_r_abk\_ [data-look="neo"].icon-shape .icon-neo path{stroke:url(#chatgpt-mermaid-\_r_abk\_-gradient);filter:drop-shadow( 1px 2px 2px rgba(185,185,185,1));}#chatgpt-mermaid-\_r_abk\_ .node text{font-size:14px;font-weight:600;letter-spacing:normal;fill:rgb(0, 79, 153);}#chatgpt-mermaid-\_r_abk\_ .edgeLabels text{font-size:13px;font-weight:600;letter-spacing:-0.08px;fill:rgb(0, 79, 153);}#chatgpt-mermaid-\_r_abk\_ .node tspan[font-weight="normal"],#chatgpt-mermaid-\_r_abk\_ .edgeLabels tspan[font-weight="normal"]{font-weight:600;}#chatgpt-mermaid-\_r_abk\_ .edgeLabel .label rect{opacity:1;rx:13px;ry:13px;fill:rgb(245, 250, 255);stroke:rgb(206, 219, 229);stroke-width:1px;}#chatgpt-mermaid-\_r_abk\_ .node rect,#chatgpt-mermaid-\_r_abk\_ .node circle,#chatgpt-mermaid-\_r_abk\_ .node ellipse,#chatgpt-mermaid-\_r_abk\_ .node polygon,#chatgpt-mermaid-\_r_abk\_ .node path{fill:rgb(229, 243, 255);stroke:rgba(0, 0, 0, 0.1);stroke-width:1px;}#chatgpt-mermaid-\_r_abk\_ .node rect{rx:16px;ry:16px;}#chatgpt-mermaid-\_r_abk\_ .mermaid-decision .label-container{fill:rgb(245, 250, 255);stroke:rgb(206, 219, 229);stroke-dasharray:2,2;}#chatgpt-mermaid-\_r_abk\_ .edgePaths .flowchart-link{stroke:rgb(143, 143, 143);stroke-width:1px;stroke-linecap:round;stroke-linejoin:round;}#chatgpt-mermaid-\_r_abk\_ .marker{fill:rgb(143, 143, 143);stroke:rgb(143, 143, 143);}#chatgpt-mermaid-\_r_abk\_ :root{--mermaid-font-family:-apple-system-body,ui-sans-serif,-apple-system,system-ui,"Segoe UI",Helvetica,"Apple Color Emoji",Arial,sans-serif,"Segoe UI Emoji","Segoe UI Symbol";}NSK Runtime APIExecution ManagerPolicy EngineSupervisorResource ControllerWorkspace ManagerSchedulerEffective PolicyPlatform ProviderLinux ProviderWindows ProvidermacOS ProviderLinux OSWindows OSmacOS OS
 
 ## **最终技术决策**
@@ -2435,7 +2434,7 @@ cgroups v2 资源控制及监控完成。
 | Scheduler              | Basic FIFO                   |
 | CLI                    | Kernel Diagnostics & Testing |
 | Windows                | 后续 Provider                  |
-| macOS                  | 后续 Provider                  |
+| macOS                  | 已移除（无 Provider，工厂拒绝）        |
 | 第一阶段目标                 | Linux Kernel MVP             |
 
 # **项目核心定义**

@@ -83,91 +83,17 @@
 
 ## 二、macOS Provider 后续方向
 
-> ❌ **本节已作废（2026-12-12）**：macOS 支持整体移除，下列条目不再执行，
-> 保留为历史记录。当前平台范围见 [README.md](README.md) 与
+> ❌ **本节已作废（2026-12-12）**：macOS 支持整体移除——provider crate、supervisor
+> 看门狗、进程内 Seatbelt 后备、CLI 选项、CI job 与三份 macOS 评估文档
+> （provider / sandbox 后继方案 / 读路径）均已删除；`provider_factory` 在 macOS
+> 主机显式拒绝（fail-closed，无回退）。下列条目不再执行，原文见 git 历史。
+> 当前平台范围为 **Linux / Windows**，见 [README.md](README.md) 与
 > [docs/development-plan.md](docs/development-plan.md)。
 
-来源:[docs/macos-provider.md](docs/macos-provider.md)「后续方向」、
-[docs/development-plan.md](docs/development-plan.md) 已知差异第 6 条。
-
-- [x] **sandbox-exec 替代方案评估**:2026-11-30 完成。新增
-      [docs/macos-sandbox-alternative-evaluation.md](docs/macos-sandbox-alternative-evaluation.md):
-      以七条硬判据(任意未改写进程树 / 运行期路径作用域 / 文件+网络两域 /
-      无 root / 无 Apple 审批 / 公开文档化 / fail-closed)逐项评估。结论
-      **不迁移**,Seatbelt 继续作为 PoC 级边界;App Sandbox 判定「不适用」
-      (编译期签名绑容器、网络 entitlement 只有 client/server 粒度、任意
-      二进制需重签才能继承沙箱);Endpoint Security 仅列 L2 预案(文件域
-      AUTH_OPEN/EXEC 等已文档化且更细,但需 root + Apple 授予的受限
-      entitlement + 签名 bundle + 用户授权,网络域到 macOS 26.4 才有未文档
-      化的 `RESERVED_5` 出站 AUTH、入站 bind/listen 无授权事件);直调
-      `sandbox_init` 传内联 SBPL 属未文档行为(SDK 头文件只承诺
-      `SANDBOX_NAMED`),仅作 CLI 缺失时的 L1 后备;虚拟化归「强隔离档」
-      而非进程级后继。基线实测:本机 macOS 26.6.2 上 sandbox-exec 仍为
-      platform 签名二进制、系统携带 511 个 `.sb` profile,`application.sb`
-      即 App Sandbox 的落地形态。评估同时固化「机制移除/语义静默变化 →
-      fail-closed」的可观测信号与动作,能力报告口径不变。
-- [x] **sandbox-exec 消失预案落地(源自上条评估的 L1)**:2026-11-30 完成。
-      **机制基线**:探针每次记录 `sandbox-exec` 存在性、**平台签名**
-      (`codesign -d --verbose=2` 判 `Platform identifier=`)与 OS/架构
-      (`uname`),写入诊断(丢失平台签名升级为 `NSK1101` 降级),使「机制被
-      替换/降级」在 `doctor` 可见。**内联后备**:`nsk-supervisor` 新增
-      `inline_sandbox.rs`,在 pre-exec 钩子内直调
-      `sandbox_init(profile, 0, &err)` 应用同一份 SBPL;钩子在 `exec` 前
-      先应用、再以「写白名单之外的金丝雀必须创建失败」做**应用后功能自检**
-      (创建成功=profile 未生效→中止子进程),失败原因经专用管道回传父进程
-      (std 只回传 errno,否则「未生效」与「无权应用」无法区分)。
-      `ProcessSpec`/`ExecutionPlan` 承载内联 profile,非 macOS 平台请求即
-      fail-closed 拒绝(绝不无沙箱执行)。**启用条件**:CLI 验证通过时始终
-      走 CLI;后备仅在 CLI 缺失/自检不过时启用,`prepare` 诊断与日志标注
-      「经未文档化后备路径生效」,`MacOSProviderConfig::prefer_inline_fallback`
-      可强制走后备(唯一能在 CLI 可用的主机上测试后备的方式)。**探针不等
-      出事才验证**:每次探测都用真实 spawn 验证后备(内联 profile 下 `true`
-      可执行 + 越权 `touch` 被拒),两路径都失败才报 `Unsupported`/`Failed`。
-      测试:跨平台单测(serde 往返、canary 选取避开写白名单)+ macOS 单测
-      (基线含平台签名、两路径各自可用性、强制后备的计划形态/未验证即拒绝)
-      + `isolation_macos` 端到端(强制后备:工作区可写、越界写 EPERM;
-      无法应用沙箱的主机跳过)。已知约束如实记录:内联 SBPL 属未文档行为、
-      `sandbox_init` 非 async-signal-safe(钩子调用前不分配,残余风险与
-      L1.5 解法写在 macos-provider.md)、本会话处于沙箱内故成功分支待
-      macOS CI 验证。跨平台 326 项测试、Windows/Linux 目标
-      `cargo check` 与 clippy 通过。
-- [x] **读路径收敛评估 + 定向读拒绝落地**：2026-12-01 完成。新增
-      [docs/macos-read-path-evaluation.md](docs/macos-read-path-evaluation.md)，
-      以实测事实（共享缓存迁到 `/System/Volumes/Preboot/Cryptexes/OS/…`、6.2 GB；
-      `/System/Library/PrivateFrameworks` 2232 项；`/usr/lib/*.dylib` 仅 12 个；
-      工具链落在 `/Library/Developer/CommandLineTools`、`/opt/homebrew` 与用户目录；
-      Apple `application.sb` 974 行 / 35 条 `allow file-read`）判定**不做全量
-      `file-read` 白名单**——清单随系统与工具链漂移，漏一项即「任何二进制都起不来」，
-      与「跑任意二进制」的契约冲突，且失败代价与收益不对称。改为落地**定向读拒绝**：
-      `seatbelt::build_profile` 在全局 `(allow file-read*)` 之后追加一条
-      `(deny file-read* (subpath …))`（SBPL 后出现者覆盖先出现者；Apple 自身
-      `application.sb` 第 80/81/93 行即此用法），清单固定 10 条凭据库
-      （`.ssh`/`.gnupg`/`.aws`/`.kube`/`.docker`/`.netrc`/`.npmrc`/
-      `.git-credentials`/`.config/gh`/`Library/Keychains`），由
-      `MacOSProviderConfig::deny_host_credentials`（默认开）与
-      `extra_read_deny_paths` 控制；包含 workspace 或 `writable_paths` 的条目
-      丢弃并写进诊断。探针每次做一对正负对照（无 deny 时 `cat` 成功 / 有 deny
-      时必须 EPERM）才报 `read_deny = Available`，否则降级诊断；端到端
-      `host_credential_paths_are_not_readable` 同样正负对照。`deny_host_paths`
-      语义（未列出宿主路径不可达）仍 fail-closed，能力报告口径不变。
-- [x] **看门狗超调窗口收紧**：2026-12-01 完成。原实现每 150 ms 扫全机 pid 表 +
-      汇总 footprint，判定后还要走 SIGTERM→500 ms 宽限→SIGKILL，最坏超调
-      ≈650 ms；缩短轮询不可行（单次迭代成本是全 pid 空间扫描）。改为
-      （`nsk-supervisor/src/watchdog/{mod,events}.rs`）：**成员集合事件化** ——
-      kqueue `EVFILT_PROC` + `NOTE_FORK`/`NOTE_EXIT` 跟踪 leader 与后代，子进程用
-      `proc_listchildpids(2)` 发现，且只登记仍在沙盒进程组内的 pid（`NOTE_TRACK`
-      在 macOS 返回 `ENOTSUP`，实测），每 1 s 与一次组扫描对账，兜住 fork+exit
-      竞争 / `EV_ERROR` / `setpgid` 逃逸；**内存采样自适应** —— 仍用
-      `EVFILT_TIMER`（kqueue 无内存过滤器），间隔取「距上限预测时间 / 4」，夹在
-      3–10 ms，达到 75%、速率未知、以及出生后 200 ms 启动窗口内直接用 3 ms
-      （启动突发对速率估计不可见）；**击杀无宽限期** —— 判定超限即
-      `killpg(SIGKILL)`，随后才通知 supervisor 记账（证据计数 → `MemoryLimitExceeded`/
-      `ProcessLimitExceeded`）；kqueue 不可用或 `prefer_polling` 时退回原轮询循环
-      （能力不变，粒度回到 150 ms）。实测（本机 macOS 26.6.2）：fork 循环 3 ms/子进程、
-      limit=4 时峰值进程数 14–22 → **5**；4 MiB 块紧循环（≈2.5 GB/s）、limit=96 MiB
-      时峰值内存 491 MiB → **99–136 MiB**。看门狗跑在独立线程（不依赖 tokio
-      runtime，进程退出或击杀后自终止，`max_lifetime` 兜底），证据新增
-      `peak_processes` 供超调断言。
+原计划与当时的结论（仅存档）：sandbox-exec 替代方案评估（结论：不迁移，Seatbelt
+保持 PoC 级边界）；sandbox-exec 消失预案（内联 `sandbox_init` 后备 + 应用后自检）；
+读路径收敛（不做全量白名单，改为定向 `file-read` 拒绝 10 条凭据库）；看门狗超调
+窗口收紧（kqueue 事件化 + 无宽限期 `killpg`）。
 
 ## 三、Linux Provider 收尾
 
@@ -286,8 +212,7 @@
 > 若触发才做」,此前未进入本清单。均**非缺陷**,不改变当前能力口径
 > (fail-closed 不变),故不排期,列此以便将来对照。
 
-来源:[docs/windows-provider.md](docs/windows-provider.md)「后续方向」、
-[docs/macos-provider.md](docs/macos-provider.md)「已知约束」。
+来源:[docs/windows-provider.md](docs/windows-provider.md)「后续方向」。
 
 - [ ] **Windows 写作用域授权回滚**:当前 AppContainer profile 授权给
       workspace/策略作用域的 ACE 与 Low 标签在 `cleanup` 后保留(profile 删除
