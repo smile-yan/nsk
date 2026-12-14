@@ -16,8 +16,8 @@ use nsk_runtime::{SandboxRuntime, SandboxRuntimeBuilder, create_default_provider
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // 1. Platform default provider: Linux bubblewrap/cgroups, Windows
-    //    Job Objects MVP.
+    // 1. Platform default provider: Linux bubblewrap/cgroups (the only
+    //    supported platform).
     let provider = create_default_provider()?;
     let caps = provider.probe().await?;
     println!("provider: {}", provider.name());
@@ -38,7 +38,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let iso = &caps.isolation;
 
     drop_unavailable(
-        iso.pid_namespace.is_available() || caps.resources.job_objects.is_available(),
+        iso.pid_namespace.is_available(),
         "process",
         &mut spec.policy.isolation.isolate_process,
         &mut dropped,

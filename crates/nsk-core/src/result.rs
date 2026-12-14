@@ -61,7 +61,7 @@ impl SandboxStatus {
 pub struct ExitInfo {
     /// Exit code, when the process exited normally.
     pub exit_code: Option<i32>,
-    /// Terminating signal number (Unix), `None` on normal exit or Windows.
+    /// Terminating signal number (Unix), `None` on normal exit.
     pub signal: Option<i32>,
     /// True when a core dump was produced.
     pub core_dumped: bool,

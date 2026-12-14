@@ -72,16 +72,13 @@ pub enum ChildExit {
 pub type ChildExitFuture = std::pin::Pin<Box<dyn std::future::Future<Output = ChildExit> + Send>>;
 
 /// A child process created by the caller (provider) instead of [`spawn`]'s
-/// `build_command` path — required when the OS spawn call is not expressible
-/// through std/tokio, e.g. Windows `CreateProcessAsUserW` with a restricted
-/// token and self-managed pipes (§11.4).
+/// `build_command` path — for providers whose OS spawn call is not expressible
+/// through std/tokio and that manage the child's pipes themselves (§11.4).
 ///
 /// The supervisor takes over monitoring exactly as for its own spawns:
 /// deadline, cancel and output-limit escalation, output collectors and the
 /// stdin writer. Dropping the exit future without awaiting it must not leak
-/// the child — implementations provide their own kill-on-drop (the Windows
-/// token spawn terminates the process in `Drop`; the job-object
-/// `KILL_ON_JOB_CLOSE` backstop covers runtime shutdown).
+/// the child — implementations provide their own kill-on-drop.
 pub struct PreSpawnedChild {
     pub pid: u32,
     /// Resolves when the child exits (or the wait fails).
@@ -104,12 +101,13 @@ impl std::fmt::Debug for PreSpawnedChild {
     }
 }
 
-/// Platform-specific instant tree-kill (e.g. `TerminateJobObject`).
+/// Platform-specific instant tree-kill hook.
 ///
 /// The supervisor owns *when* to escalate; the platform mechanism owns
 /// *how*. Every termination path invokes it alongside the Unix group
-/// escalation, which is a no-op on non-Unix platforms — without this hook,
-/// Windows sandboxes are never killed on deadline/cancel (§8.4).
+/// escalation, which is a no-op where process groups are unavailable —
+/// without this hook such sandboxes would never be killed on
+/// deadline/cancel (§8.4).
 pub struct PlatformKill(pub std::sync::Arc<dyn Fn() + Send + Sync>);
 
 impl std::fmt::Debug for PlatformKill {
@@ -143,7 +141,7 @@ pub struct SupervisorConfig {
     pub collector_drain_grace: Duration,
     /// Event tap for streaming output chunks and termination notices.
     pub tap: Option<broadcast::Sender<SupervisorEvent>>,
-    /// Platform kill mechanism (Job Objects on Windows, §11.3).
+    /// Platform kill mechanism (§11.3).
     pub platform_kill: Option<PlatformKill>,
 }
 

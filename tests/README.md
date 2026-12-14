@@ -16,8 +16,6 @@
 | `crates/nsk-runtime/tests/disk_limit_integration.rs` + `disk_watchdog` 单测 | 磁盘用量看门狗（超限判定、峰值记录、扫描预算、符号链接） | Unix |
 | `crates/nsk-provider-linux/tests/isolation_linux.rs` | 真实 OS 隔离安全测试（§20.2） | Linux + bubblewrap |
 | `crates/nsk-provider-linux/tests/seccomp_linux.rs` | seccomp allowlist 运行时验证（§10.8，默认关闭） | Linux |
-| `crates/nsk-provider-windows/tests/job_windows.rs` | Job Object 资源限制与完成端口限值事件判定 | Windows |
-| `crates/nsk-provider-windows/tests/appcontainer_windows.rs` | AppContainer 隔离验收（fs/network 边界、profile 生命周期） | Windows |
 | `crates/nsk-cli/tests` | CLI 端到端（含 `remote_control.rs`：真实两进程 `ps`/`cancel`/`inspect --id`） | Unix / 任意 |
 
 运行方式：
@@ -29,10 +27,9 @@ NSK_STRESS_ITERS=1000 cargo test -p nsk-runtime --test stress -- --ignored
 cargo test -p nsk-runtime --test registry_integration    # 跨进程注册表 / 取消信箱
 cargo test -p nsk-cli --test remote_control              # 真实两进程 ps / cancel
 cargo test -p nsk-provider-linux --test isolation_linux  # Linux 隔离验收
-cargo test -p nsk-provider-windows --test appcontainer_windows  # Windows 容器验收
 ```
 
-> 平台验收用例由探针结果驱动：无对应机制的主机自动跳过，因此 Linux / Windows
-> CI runner 上 `cargo test --workspace` 可全绿。支持的平台只有 Linux 与
-> Windows；macOS 支持已移除（无 Provider，工厂显式拒绝），在该平台上依赖
-> 沙箱执行的用例会 fail-closed 失败，详见 [docs/testing.md](../docs/testing.md)。
+> 平台验收用例由探针结果驱动：无对应机制的主机自动跳过，因此 Linux CI runner
+> 上 `cargo test --workspace` 可全绿。支持的平台只有 Linux；macOS 与 Windows
+> 支持均已移除（无 Provider，工厂显式拒绝），在这些平台上依赖沙箱执行的用例
+> 会 fail-closed 失败，详见 [docs/testing.md](../docs/testing.md)。

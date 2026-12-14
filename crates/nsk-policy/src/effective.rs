@@ -272,7 +272,7 @@ fn match_policy(
     )?;
     // Filesystem/network isolation is matched against the domain-level
     // mechanism fields: providers can satisfy these domains with mechanisms
-    // other than namespaces (e.g. AppContainer on Windows).
+    // other than namespaces (e.g. filesystem ACLs).
     let filesystem = check_domain(
         req_iso.isolate_filesystem,
         "filesystem",
@@ -371,8 +371,6 @@ fn match_policy(
     // rank before degraded per-user rlimits, reactive watchdogs last.
     let enforced_by = if res.cgroup_v2.is_available() && res.controllers.pids.is_available() {
         "cgroup pids.max".to_string()
-    } else if res.job_objects.is_available() {
-        "Job Object active process limit (Windows)".to_string()
     } else if res.rlimit_processes.is_available() {
         "rlimit NPROC (per-user semantics; degraded)".to_string()
     } else if res.process_watchdog.is_available() {
@@ -514,10 +512,9 @@ fn match_limits(
 
     let cgroup_ok = res.cgroup_v2.is_available();
     let cgroup_memory = cgroup_ok && res.controllers.memory.is_available();
-    let job_memory = res.job_objects.is_available();
 
-    // Memory: cgroup memory.max → Job Object memory limit → rlimit AS
-    // (degraded) → watchdog (reactive) → fail.
+    // Memory: cgroup memory.max → rlimit AS (degraded) → watchdog (reactive)
+    // → fail.
     out.push(if cgroup_memory {
         AppliedLimit {
             kind: LimitKind::Memory,
@@ -526,15 +523,6 @@ fn match_limits(
             status: CapabilityStatus::Available,
             mechanism: Some("cgroup v2 memory.max".into()),
             detail: None,
-        }
-    } else if job_memory {
-        AppliedLimit {
-            kind: LimitKind::Memory,
-            requested: format_bytes(limits.memory_bytes),
-            effective: Some(format_bytes(limits.memory_bytes)),
-            status: CapabilityStatus::Available,
-            mechanism: Some("Job Object process/job memory limit (Windows)".into()),
-            detail: Some("commit-charge based; allocation beyond the limit fails in the child".into()),
         }
     } else if res.rlimit_address_space.is_available() {
         limitations.push(Diagnostic::warning(
@@ -600,8 +588,7 @@ fn match_limits(
         detail: None,
     });
 
-    // CPU quota — cgroup cpu.max → Job Object CPU rate control → degrade
-    // (record, don't fail).
+    // CPU quota — cgroup cpu.max → degrade (record, don't fail).
     out.push(if cgroup_ok && res.controllers.cpu.is_available() {
         AppliedLimit {
             kind: LimitKind::CpuQuota,
@@ -615,29 +602,6 @@ fn match_limits(
             status: CapabilityStatus::Available,
             mechanism: Some("cgroup v2 cpu.max".into()),
             detail: None,
-        }
-    } else if job_memory {
-        let effective = limits
-            .cpu_quota
-            .map(|q| format!("{:.2} cores", q.cores));
-        AppliedLimit {
-            kind: LimitKind::CpuQuota,
-            requested: limits
-                .cpu_quota
-                .map(|q| format!("{:.2} cores", q.cores))
-                .unwrap_or_else(|| "unlimited".into()),
-            status: if limits.cpu_quota.is_some() {
-                CapabilityStatus::Available
-            } else {
-                CapabilityStatus::NotConfigured
-            },
-            mechanism: if limits.cpu_quota.is_some() {
-                Some("Job Object CPU rate control (Windows; hard limit)".into())
-            } else {
-                None
-            },
-            effective,
-            detail: Some("1% granularity (CpuRate is percent × 100)".into()),
         }
     } else {
         if limits.cpu_quota.is_some() {
@@ -655,7 +619,7 @@ fn match_limits(
             effective: None,
             status: CapabilityStatus::Unsupported,
             mechanism: None,
-            detail: Some("requires cgroups v2 cpu controller or Job Object CPU rate control".into()),
+            detail: Some("requires the cgroups v2 cpu controller".into()),
         }
     });
 
@@ -819,7 +783,6 @@ mod tests {
                 rlimits: a,
                 rlimit_address_space: a,
                 rlimit_processes: a,
-                job_objects: CapabilityStatus::Unsupported,
                 memory_watchdog: CapabilityStatus::Unsupported,
                 process_watchdog: CapabilityStatus::Unsupported,
                 process_tree_kill: a,
@@ -845,18 +808,14 @@ mod tests {
         caps
     }
 
-    /// Absolute executable that satisfies §6.3 validation on every platform
-    /// ("/bin/echo" is not `is_absolute()` on Windows and fails NSK2000).
-    fn any_absolute_exe() -> &'static str {
-        if cfg!(windows) {
-            "C:\\Windows\\System32\\cmd.exe"
-        } else {
-            "/bin/echo"
-        }
+    /// Absolute executable that satisfies §6.3 validation (§6.3 requires an
+    /// absolute path; the only supported platform is Linux).
+    fn absolute_exe() -> &'static str {
+        "/bin/echo"
     }
 
     fn spec(policy: SandboxPolicy) -> SandboxSpec {
-        let mut s = SandboxSpec::new(CommandSpec::new(any_absolute_exe()));
+        let mut s = SandboxSpec::new(CommandSpec::new(absolute_exe()));
         s.workspace = WorkspaceSpec::ephemeral();
         s.policy = policy;
         s
@@ -1023,24 +982,6 @@ mod tests {
         assert!(disk.detail.as_deref().unwrap().contains("advisory"));
     }
 
-    /// Windows-style capability snapshot: Job Objects, no namespaces, no
-    /// rlimits, no cgroups.
-    fn windows_caps() -> PlatformCapabilities {
-        let mut caps = full_caps();
-        caps.platform = nsk_core::capability::Platform::Windows;
-        caps.isolation = IsolationCapabilities::unsupported();
-        caps.resources.cgroup_v2 = CapabilityStatus::Unsupported;
-        caps.resources.controllers = CgroupControllers::unsupported();
-        caps.resources.rlimits = CapabilityStatus::Unsupported;
-        caps.resources.rlimit_address_space = CapabilityStatus::Unsupported;
-        caps.resources.rlimit_processes = CapabilityStatus::Unsupported;
-        caps.resources.job_objects = CapabilityStatus::Available;
-        caps.resources.process_tree_kill = CapabilityStatus::Available;
-        caps.security = SecurityCapabilities::unsupported();
-        caps.security.privilege_dropping = CapabilityStatus::NotConfigured;
-        caps
-    }
-
     /// Capability snapshot for a provider that isolates filesystem/network at
     /// the domain level (no namespaces, no cgroups) and can therefore only
     /// enforce resource limits reactively.
@@ -1054,7 +995,6 @@ mod tests {
         caps.resources.controllers = CgroupControllers::unsupported();
         caps.resources.rlimit_address_space = CapabilityStatus::Unsupported;
         caps.resources.rlimit_processes = CapabilityStatus::Unsupported;
-        caps.resources.job_objects = CapabilityStatus::Unsupported;
         caps.resources.memory_watchdog = CapabilityStatus::Available;
         caps.resources.process_watchdog = CapabilityStatus::Available;
         caps.resources.process_tree_kill = CapabilityStatus::Available;
@@ -1078,53 +1018,11 @@ mod tests {
         policy
     }
 
-    /// Domain-isolation-free policy with limits intact (Windows-compatible).
-    fn windows_policy() -> SandboxPolicy {
-        let mut policy = SandboxPolicy::minimal();
-        policy.isolation = IsolationPolicy {
-            isolate_process: false,
-            isolate_filesystem: false,
-            isolate_network: false,
-            isolate_ipc: false,
-            isolate_uts: false,
-        };
-        policy.filesystem.isolate_root = false;
-        policy.filesystem.deny_host_paths = false;
-        policy.security.no_new_privileges = false;
-        policy
-    }
-
+    /// Filesystem/network isolation requested from a provider that has no
+    /// isolation mechanism at all must fail closed, not degrade.
     #[test]
-    fn windows_job_objects_enforce_memory_and_processes() {
-        let eff = resolve(&spec(windows_policy()), &windows_caps()).expect("resolve");
-        let mem = eff
-            .applied
-            .resources
-            .iter()
-            .find(|l| l.kind == LimitKind::Memory)
-            .expect("memory limit");
-        assert_eq!(
-            mem.mechanism.as_deref(),
-            Some("Job Object process/job memory limit (Windows)")
-        );
-        assert_eq!(
-            eff.applied.process.enforced_by,
-            "Job Object active process limit (Windows)"
-        );
-        let quota = eff
-            .applied
-            .resources
-            .iter()
-            .find(|l| l.kind == LimitKind::CpuQuota)
-            .expect("quota limit");
-        assert_eq!(quota.status, CapabilityStatus::Available);
-        assert!(quota.mechanism.as_deref().unwrap().contains("Job Object"));
-    }
-
-    #[test]
-    fn windows_still_fails_closed_on_fs_network_isolation() {
-        // Job Objects provide no filesystem/network isolation (§11.3).
-        let err = resolve(&spec(domain_policy()), &windows_caps()).expect_err("must refuse");
+    fn domain_isolation_fails_closed_without_a_mechanism() {
+        let err = resolve(&spec(domain_policy()), &no_isolation_caps()).expect_err("must refuse");
         assert!(matches!(err, SandboxError::CapabilityInsufficient { .. }));
     }
 

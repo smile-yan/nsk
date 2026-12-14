@@ -93,7 +93,6 @@ impl SandboxProvider for MockProvider {
                 rlimits: CapabilityStatus::Available,
                 rlimit_address_space: degraded_rlimit_status(),
                 rlimit_processes: degraded_rlimit_status(),
-                job_objects: CapabilityStatus::Unsupported,
                 memory_watchdog: CapabilityStatus::Unsupported,
                 process_watchdog: CapabilityStatus::Unsupported,
                 process_tree_kill: CapabilityStatus::Available,
@@ -244,14 +243,9 @@ mod tests {
         // does), but prepare re-validates the spec. The runtime's resolve()
         // is the fail-closed gate; here we assert the resolve step.
         use nsk_core::spec::{CommandSpec, SandboxSpec, WorkspaceSpec};
-        // §6.3: absolute per-platform syntax ("/bin/echo" is not absolute on
-        // Windows and would fail validation with NSK2000).
-        let exe = if cfg!(windows) {
-            "C:\\Windows\\System32\\cmd.exe"
-        } else {
-            "/bin/echo"
-        };
-        let mut spec = SandboxSpec::new(CommandSpec::new(exe));
+        // §6.3: validation requires an absolute executable path (Linux is the
+        // only supported platform).
+        let mut spec = SandboxSpec::new(CommandSpec::new("/bin/echo"));
         spec.workspace = WorkspaceSpec::ephemeral();
         spec.policy = nsk_core::policy::SandboxPolicy::minimal();
 

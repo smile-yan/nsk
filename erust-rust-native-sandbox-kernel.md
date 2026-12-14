@@ -4,11 +4,11 @@
 
 项目定位：独立的操作系统级受限程序执行内核
 
-> ⚠️ **状态更新（2026-12-12）**：macOS 支持已整体移除——provider crate、supervisor 看门狗、进程内 Seatbelt 后备、CLI 选项、CI job 与三份 macOS 评估文档均已删除；`nsk-runtime::provider_factory` 在 macOS 主机上显式拒绝（fail-closed，无回退）。本文档中 macOS 相关章节仅作为**历史设计记录**保留，当前平台范围为 **Linux / Windows**，进度与口径以 [docs/development-plan.md](docs/development-plan.md) 为准。
+> ⚠️ **状态更新（2026-12-14）**：macOS 与 Windows 支持均已整体移除。macOS（2026-12-12）删除 provider crate、supervisor 看门狗、进程内 Seatbelt 后备、CLI 选项、CI job 与三份评估文档；Windows（2026-12-14）删除 `nsk-provider-windows` crate（Job Objects / 受限令牌 / AppContainer / 限值事件全链路 + 两套验收测试）、`--provider windows` CLI 选项、CI windows job、`docs/windows-provider.md`，以及跨 crate 的 Windows 专用代码路径（`resources.job_objects` 能力项、Job Object 机制阶梯、`ProcessSpec.creation_flags`、`LOCALAPPDATA` 状态目录、`cfg(windows)` 分支）。`nsk-runtime::provider_factory` 在 macOS / Windows 主机上均显式拒绝（fail-closed，无回退）。**当前平台范围仅为 Linux**；本文档中 macOS / Windows 相关章节仅作为**历史设计记录**保留，进度与口径以 [docs/development-plan.md](docs/development-plan.md) 为准。
 
 > ## 📌 开发进度（2026-12-01 更新）
 >
-> **Phase 0–18 已实现并通过 383 项自动化测试（Linux / Windows 主机实测；Linux 特定路径在开发机上完成编译验证 + 单元测试，运行时验收由对应平台 CI 执行）；Provider 覆盖 Linux（Phase 6/10）与 Windows（Phase 15），其中 macOS Provider（Phase 16）已于 2026-12-12 随 macOS 支持整体撤回；Phase 17/18 为里程碑之后的工程与能力收口（可运行示例集、跨进程控制面、磁盘用量档）。当前进度以 [docs/development-plan.md](docs/development-plan.md) 为准。**
+> **Phase 0–18 已实现，Provider 范围收敛为 Linux（Phase 6/10；Linux 特定路径在开发机上完成编译验证 + 单元测试，运行时验收由 Linux CI 执行）。Windows Provider（Phase 15）已于 2026-12-14、macOS Provider（Phase 16）已于 2026-12-12 随对应平台支持整体撤回；Phase 17/18 为里程碑之后的工程与能力收口（可运行示例集、跨进程控制面、磁盘用量档）。当前进度与测试口径以 [docs/development-plan.md](docs/development-plan.md) 为准。**
 >
 > ### 交付总览
 >
@@ -17,8 +17,8 @@
 > | Cargo Workspace | 12 个内核 crate，~28,300 行 Rust（含单元/集成测试）；另有 `examples/`（`nsk-examples`，workspace 成员，不计入内核 12 crate）约 600 行示例 |
 > | 自动化测试 | 383 项（单元 / 集成 / 安全 / 恢复 / 跨进程控制 / 磁盘看门狗；含 6 项 `#[ignore]` 压力与长探针用例，另行 `--ignored` 运行；平台验收用例按探针结果在无对应机制的主机上自动跳过） |
 > | 代码质量 | `cargo clippy --workspace --all-targets -- -D warnings` 零告警；`cargo fmt --check` 通过 |
-> | CI | GitHub Actions：Linux 全量隔离 / seccomp / 有界压力验收（安装 bubblewrap）+ Windows Job Objects / AppContainer 验收 + fmt + clippy（原 macOS Seatbelt job 已随 macOS 支持移除） |
-> | 文档 | README + docs/（架构、安全模型、策略、生命周期、Linux/Windows Provider、跨进程运行注册表、磁盘限额评估、测试体系、开发计划；原 macOS Provider 文档与两篇 macOS 评估文档已删除） |
+> | CI | GitHub Actions：Linux 全量隔离 / seccomp / 有界压力验收（安装 bubblewrap）+ fmt + clippy（原 Windows Job Objects / AppContainer job 与 macOS Seatbelt job 已随对应平台支持移除） |
+> | 文档 | README + docs/（架构、安全模型、策略、生命周期、Linux Provider、跨进程运行注册表、磁盘限额评估、测试体系、开发计划；原 Windows Provider 文档、macOS Provider 文档与两篇 macOS 评估文档已删除） |
 >
 > ### Phase 完成状态（§18.1 对照）
 >
@@ -39,7 +39,7 @@
 > | 12 | Diagnostics（能力报告 / 诊断码 / tracing） | ✅ 完成 |
 > | 13 | CLI（doctor / capabilities / run / ps / cancel / inspect / cleanup） | ✅ 完成 |
 > | 14 | Stability & Security（安全 / 压力 / 恢复测试矩阵） | ✅ 完成* |
-> | 15 | Windows Provider | ✅ 完成（Job Objects + 受限令牌 spawn + AppContainer fs/network 隔离 + 完成端口限值事件判定，windows CI 运行时验收） |
+> | 15 | Windows Provider | ❌ 已撤回（2026-12-14 随 Windows 支持整体移除；曾交付 Job Objects + 受限令牌 spawn + AppContainer fs/network 隔离 + 完成端口限值事件判定） |
 > | 16 | macOS Provider | ❌ 已撤回（2026-12-12 随 macOS 支持整体移除；曾交付 Seatbelt PoC + 看门狗） |
 > | 17 | 使用示例集（文档 / 开发体验） | ✅ 完成（`nsk-examples`：6 个可运行单文件场景 + 示例 README，随 CI 编译与 clippy 检查） |
 > | 18 | 跨进程控制面 + 磁盘用量档 | ✅ 完成（运行注册表 + 取消信箱：`nsk ps` / `nsk inspect --id` / `nsk cancel`；磁盘经评估无硬配额，落地为运行时用量看门狗 + `disk_limit_hits` 证据判定） |
@@ -75,7 +75,7 @@
 > cargo run -p nsk-cli -- run --profile strict -- /bin/sh -c 'echo hello'
 > ```
 >
-> 里程碑对照（§19）：M1–M11 全部达成（M5/M6/M8/M10 的运行时验收由 Linux CI 执行，M11 由 windows CI）；M12（macOS Provider PoC）已于 2026-12-12 随 macOS 支持撤回。Phase 17/18 为里程碑之后追加的工程与能力收口项，不改变 §19 的里程碑定义。
+> 里程碑对照（§19）：M1–M10 达成（M5/M6/M8/M10 的运行时验收由 Linux CI 执行）；M11（Windows Provider MVP）已于 2026-12-14、M12（macOS Provider PoC）已于 2026-12-12 随对应平台支持撤回。Phase 17/18 为里程碑之后追加的工程与能力收口项，不改变 §19 的里程碑定义。
 
 ---
 
@@ -152,7 +152,7 @@
 优先利用宿主操作系统原生安全机制。
 
 - Linux：Namespaces、cgroups、seccomp、rlimits。
-- Windows：Job Objects、Restricted Token、AppContainer 等。
+- ~~Windows：Job Objects、Restricted Token、AppContainer 等。~~（2026-12-14 移除：当前无 Windows Provider）
 - ~~macOS：经过验证的系统隔离机制。~~（2026-12-12 移除：当前无 macOS Provider）
 
 内核负责协调这些机制，而不是重新实现操作系统。
@@ -251,9 +251,7 @@ Provider · Isolation · Process · Resource · Filesystem
 
 Namespaces / cgroups / seccomp
 
-**Windows Provider**
-
-Job / Token / AppContainer
+**Windows Provider**（2026-12-14 已移除）
 
 **macOS Provider**（2026-12-12 已移除）
 
@@ -860,7 +858,7 @@ Supervisor 应能够：
 
 Linux 应以 cgroup 作为主要进程集合管理机制，Process Group 作为辅助机制。
 
-Windows 应以 Job Object 为主要进程集合管理机制。
+~~Windows 应以 Job Object 为主要进程集合管理机制。~~（2026-12-14 随 Windows 支持移除）
 
 ~~macOS 应根据实际验证过的机制实现进程集合管理。~~（2026-12-12 随 macOS 支持移除）
 
@@ -1245,6 +1243,8 @@ cgroups v2 的可用性不等于用户具有创建和管理 cgroup 的权限。
 
 # **十一、Windows Provider 设计**
 
+> ⚠️ **本章为历史设计记录，已于 2026-12-14 作废**：Windows 支持整体移除——`nsk-provider-windows` crate、两套验收测试、CLI `--provider windows`、CI job 与 `docs/windows-provider.md` 均已删除，`provider_factory` 在 Windows 主机显式拒绝（fail-closed，无回退）。以下内容仅作存档，**不代表当前实现**；当前平台范围仅为 Linux。
+
 **Windows Provider 暂不进入第一阶段正式开发。**
 
 Windows Provider 需要独立设计安全边界，而不是照搬 Linux Namespace。
@@ -1369,7 +1369,7 @@ nsk/
 │   ├── policy.md
 │   ├── lifecycle.md
 │   ├── linux-provider.md
-│   ├── windows-provider.md
+│   ├── windows-provider.md        # 已删除（2026-12-14）
 │   ├── macos-provider.md          # 已删除（2026-12-12）
 │   ├── testing.md
 │   └── development-plan.md
@@ -1464,15 +1464,9 @@ nsk/
 │   │       ├── process.rs
 │   │       └── cleanup.rs
 │   │
-│   ├── nsk-provider-windows/
-│   │   ├── Cargo.toml
-│   │   └── src/
-│   │       ├── lib.rs
-│   │       ├── provider.rs
-│   │       ├── probe.rs
-│   │       ├── job.rs
-│   │       ├── token.rs
-│   │       └── appcontainer.rs
+│   ├── nsk-provider-windows/       # 已删除（2026-12-14，整个子树）
+│   │   # Cargo.toml 与 src/{lib,probe,job,token,appcontainer,spawn,cmdline,limits,limit_events}.rs
+│   │   # 及 tests/{job_windows,appcontainer_windows}.rs 随 crate 一并删除
 │   │
 │   ├── nsk-provider-macos/        # 已删除（2026-12-12，整个子树）
 │   │   # Cargo.toml 与 src/{lib,provider,probe,isolation}.rs 随 crate 一并删除
@@ -1542,7 +1536,7 @@ members = [
     "crates/nsk-workspace",
     "crates/nsk-provider",
     "crates/nsk-provider-linux",
-    "crates/nsk-provider-windows",
+    # "crates/nsk-provider-windows",   # 已删除（2026-12-14）
     # "crates/nsk-provider-macos",   # 已删除（2026-12-12）
     "crates/nsk-scheduler",
     "crates/nsk-cli",
@@ -2187,7 +2181,9 @@ Test System
 
 **交付：Linux Kernel V0.1 Release Candidate。**
 
-### **Phase 15 — Windows Provider**
+### **Phase 15 — Windows Provider**（❌ 2026-12-14 已撤回）
+
+> 已随 Windows 支持整体移除：provider crate、两套验收测试、CLI 选项、CI job 与相关文档均删除。以下为历史交付记录，不再执行。
 
 预计 8～12 个工作日，初步估算
 
@@ -2257,7 +2253,7 @@ Test System
 | Sprint 9   | Scheduler + Diagnostics | 调度与诊断                   |
 | Sprint 10  | CLI + Security          | 测试工具及安全验证               |
 | Sprint 11  | Stability               | 稳定性及回归测试                |
-| Sprint 12+ | Windows                 | Windows Provider        |
+| ~~Sprint 12+~~ | ~~Windows~~                  | ~~Windows Provider~~（2026-12-14 已撤回） |
 | ~~Sprint 13+~~ | ~~macOS~~                   | ~~macOS Provider~~（2026-12-12 已撤回） |
 | Sprint 14+ | 示例与开发体验（追加）            | `nsk-examples` + 示例文档   |
 | Sprint 15+ | 跨进程控制面 + 磁盘档（追加）       | 注册表/取消信箱 + 用量看门狗       |
@@ -2433,7 +2429,7 @@ cgroups v2 资源控制及监控完成。
 | Lifecycle              | Runtime Manager              |
 | Scheduler              | Basic FIFO                   |
 | CLI                    | Kernel Diagnostics & Testing |
-| Windows                | 后续 Provider                  |
+| Windows                | 已移除（无 Provider，工厂拒绝）        |
 | macOS                  | 已移除（无 Provider，工厂拒绝）        |
 | 第一阶段目标                 | Linux Kernel MVP             |
 

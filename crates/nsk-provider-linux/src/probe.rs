@@ -250,7 +250,6 @@ pub async fn probe_with_config(config: &LinuxProviderConfig) -> PlatformCapabili
     // rungs on Linux.
     caps.resources.rlimit_address_space = CapabilityStatus::Available;
     caps.resources.rlimit_processes = CapabilityStatus::Available;
-    caps.resources.job_objects = CapabilityStatus::Unsupported;
     caps.resources.memory_watchdog = CapabilityStatus::Unsupported;
     caps.resources.process_watchdog = CapabilityStatus::Unsupported;
     caps.resources.disk_quota = CapabilityStatus::Unsupported;

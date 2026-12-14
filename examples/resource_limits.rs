@@ -28,7 +28,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("provider: {}", provider.name());
     println!(
         "hard memory enforcement available: {}",
-        caps.resources.cgroup_v2.is_available() || caps.resources.job_objects.is_available()
+        caps.resources.cgroup_v2.is_available()
     );
 
     let mut spec = SandboxSpec::new(
@@ -42,8 +42,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Keep the policy honest: drop the isolation domains this provider
     // cannot honor (see hello_sandbox for the fully annotated variant).
     let iso = &caps.isolation;
-    spec.policy.isolation.isolate_process &=
-        iso.pid_namespace.is_available() || caps.resources.job_objects.is_available();
+    spec.policy.isolation.isolate_process &= iso.pid_namespace.is_available();
     spec.policy.isolation.isolate_filesystem &= iso.filesystem_isolation.is_available();
     spec.policy.isolation.isolate_network &= iso.network_isolation.is_available();
     spec.policy.isolation.isolate_ipc &= iso.ipc_namespace.is_available();

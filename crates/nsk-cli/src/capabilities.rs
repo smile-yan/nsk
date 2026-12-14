@@ -57,7 +57,6 @@ pub fn flatten(caps: &PlatformCapabilities) -> Vec<CapabilityRow> {
         ("resources.rlimits", res.rlimits),
         ("resources.rlimit_address_space", res.rlimit_address_space),
         ("resources.rlimit_processes", res.rlimit_processes),
-        ("resources.job_objects", res.job_objects),
         ("resources.memory_watchdog", res.memory_watchdog),
         ("resources.process_watchdog", res.process_watchdog),
         ("resources.process_tree_kill", res.process_tree_kill),

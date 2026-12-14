@@ -22,7 +22,7 @@ NSK（Native Sandbox Kernel）是一个 Rust 编写的、跨平台、操作系�
 
 - `nsk-runtime`：`Runtime` / `SandboxManager`，提供 `create` / `start` / `wait` / `cancel` / `inspect` / `cleanup` / `execute` / `capabilities` / `subscribe` / `list`。
 - `nsk-scheduler`：FIFO 队列 + 全局并发预算 + 取消。
-- `nsk-provider`：Linux / Windows 两平台实现（macOS 支持已移除）。
+- `nsk-provider`：Linux 平台实现（macOS 与 Windows 支持均已移除，工厂显式拒绝）。
 - `nsk-core`：`SandboxSpec` / `SandboxResult` / `SandboxStatus` / `ResourceLimits` / `OutputPolicy` / `Diagnostic` 等类型。
 - `nsk-cli`：`doctor` / `capabilities` / `run` / `ps` / `cancel` / `inspect` / `cleanup`。
 
@@ -189,7 +189,7 @@ flowchart TB
     EX --> MAP["Status mapping<br/>diagnostics · verdict"]
     EX --> SCHED["nsk-scheduler<br/>FIFO · concurrency budget"]
     SCHED --> RT["nsk-runtime<br/>SandboxManager"]
-    RT --> PROV["Linux / Windows Provider"]
+    RT --> PROV["Linux Provider"]
     MAP --> HTTP
     FS --> EX
 ```
@@ -474,13 +474,12 @@ POST /judge
 - seccomp allowlist 默认关闭，启用前按 NSK `§10.8` 验证；
 - 监听 `127.0.0.1`，通过反向代理暴露，并启用 token 鉴权。
 
-### 10.2 Windows
+### 10.2 非 Linux 平台
 
-Windows 仍不建议直接作为判题生产环境：
-
-- 无 `isolate_root`，网络策略只支持 `Disabled`，授权 ACE 不回滚。
-
-macOS 支持已在 NSK 侧整体移除（无 Provider，工厂显式拒绝）。
+Windows 支持已在 NSK 侧整体移除（`nsk-provider-windows` crate、Job Objects /
+AppContainer 全链路与 CLI 选项均已删除），macOS 支持此前同样移除；两者在
+`provider_factory` 中都返回显式错误（fail-closed，无降级回退）。因此服务层
+只应把 Linux 视为可部署目标。
 
 ### 10.3 资源上限
 
@@ -582,7 +581,7 @@ macOS 支持已在 NSK 侧整体移除（无 Provider，工厂显式拒绝）。
 3. **状态语义差异**：NSK 的 `ProcessLimitExceeded` / `DiskLimitExceeded` / `Cancelled` 不在 go-judge 原始状态枚举中；需决定扩展 verdict 还是兼容映射。
 4. **文件缓存泄漏**：客户端必须显式清理 `fileId`；服务端必须有 TTL 与容量上限兜底。
 5. **证据保留**：不要把 NSK 的 diagnostics / limit evidence 在映射时丢掉；它们是 fail-closed 与状态判定的依据。
-6. **平台边界**：Windows 的限制是机制性的，不是 bug；不要承诺 OJ 级生产隔离。
+6. **平台边界**：NSK 当前只有 Linux Provider，macOS / Windows 返回显式错误；服务层不要承诺跨平台 OJ 级生产隔离。
 7. **版本口径**：README 写 V0.2，但 crate 版本仍是 `0.1.0`，仓库只有 `v0.1` 标签；新服务应明确自己的版本号与兼容矩阵。
 
 ---

@@ -15,8 +15,9 @@ use crate::diagnostic::Diagnostic;
 #[derive(Default)]
 pub enum Platform {
     Linux,
-    /// macOS hosts are still *detected* so the provider factory can refuse
-    /// them explicitly — there is no macOS provider and no fallback.
+    /// macOS and Windows hosts are still *detected* so the provider factory
+    /// can refuse them explicitly — neither has a provider and neither gets a
+    /// fallback.
     MacOS,
     Windows,
     #[default]
@@ -86,7 +87,7 @@ pub struct ToolInfo {
 /// Namespace fields describe the *specific* namespace mechanisms (honest
 /// per-mechanism detail); the domain fields describe whether the platform can
 /// isolate the *domain* at all, by any mechanism (mount namespaces on Linux,
-/// AppContainer on Windows). The Policy Engine
+/// filesystem ACLs elsewhere). The Policy Engine
 /// matches isolation requests against the domain fields (§6.3): a policy asks
 /// "can the filesystem be isolated?", not "is there a mount namespace?".
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -97,11 +98,12 @@ pub struct IsolationCapabilities {
     pub network_namespace: CapabilityStatus,
     pub ipc_namespace: CapabilityStatus,
     pub uts_namespace: CapabilityStatus,
-    /// Filesystem isolation via any mechanism (mount namespace, AppContainer
+    /// Filesystem isolation via any mechanism (mount namespace, filesystem
     /// ACLs).
     #[serde(default)]
     pub filesystem_isolation: CapabilityStatus,
-    /// Network isolation via any mechanism (network namespace, AppContainer).
+    /// Network isolation via any mechanism (network namespace, firewall
+    /// rules).
     #[serde(default)]
     pub network_isolation: CapabilityStatus,
     /// External isolation launcher used by the provider.
@@ -111,7 +113,7 @@ pub struct IsolationCapabilities {
 /// Resource-control capabilities (§9.3).
 ///
 /// The Policy Engine resolves each requested limit through a mechanism ladder
-/// (§6.4): preventive per-sandbox mechanisms (cgroups, Job Objects) are
+/// (§6.4): preventive per-sandbox mechanisms (cgroups) are
 /// preferred over degraded per-process mechanisms (rlimit AS/NPROC) and
 /// reactive watchdogs. Each rung has its own capability so the applied policy
 /// never claims a mechanism the provider will not actually apply.
@@ -124,17 +126,13 @@ pub struct ResourceCapabilities {
     /// (RLIMIT_NOFILE / FSIZE / CPU).
     pub rlimits: CapabilityStatus,
     /// RLIMIT_AS usable to enforce memory limits (Unix: yes, where the kernel
-    /// enforces it; Windows: no rlimits at all).
+    /// enforces it).
     #[serde(default)]
     pub rlimit_address_space: CapabilityStatus,
     /// RLIMIT_NPROC usable to enforce per-sandbox process limits (Unix:
-    /// degraded per-user semantics; Windows: no rlimits).
+    /// degraded per-user semantics).
     #[serde(default)]
     pub rlimit_processes: CapabilityStatus,
-    /// Windows Job Objects: preventive per-process-tree memory, CPU-rate,
-    /// active-process limits and whole-tree termination.
-    #[serde(default)]
-    pub job_objects: CapabilityStatus,
     /// Reactive memory enforcement: poll per-process usage and kill on
     /// exceed (reactive by construction; has an overshoot window by design).
     #[serde(default)]
@@ -230,7 +228,6 @@ impl ResourceCapabilities {
             rlimits: CapabilityStatus::Available,
             rlimit_address_space: CapabilityStatus::Available,
             rlimit_processes: CapabilityStatus::Available,
-            job_objects: CapabilityStatus::Unsupported,
             memory_watchdog: CapabilityStatus::Unsupported,
             process_watchdog: CapabilityStatus::Unsupported,
             process_tree_kill: CapabilityStatus::Unknown,
@@ -299,7 +296,7 @@ mod tests {
 
     #[test]
     fn serde_roundtrip() {
-        let caps = PlatformCapabilities::unimplemented(Platform::Windows, "win provider pending");
+        let caps = PlatformCapabilities::unimplemented(Platform::Windows, "windows unsupported");
         let json = serde_json::to_string(&caps).unwrap();
         let back: PlatformCapabilities = serde_json::from_str(&json).unwrap();
         assert_eq!(back, caps);

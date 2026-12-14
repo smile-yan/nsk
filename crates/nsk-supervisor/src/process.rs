@@ -44,9 +44,6 @@ pub struct ProcessSpec {
     /// and `cgroup.kill` has nothing to kill. Joining before `exec` closes the
     /// window — every descendant inherits the membership.
     pub cgroup_procs: Option<PathBuf>,
-    /// Extra `CreateProcess` flags (Windows only; e.g. `CREATE_SUSPENDED`
-    /// so a provider can assign the child to a Job Object before resume).
-    pub creation_flags: u32,
 }
 
 impl ProcessSpec {
@@ -61,7 +58,6 @@ impl ProcessSpec {
             rlimits: Vec::new(),
             pre_open_files: Vec::new(),
             cgroup_procs: None,
-            creation_flags: 0,
         }
     }
 
@@ -263,21 +259,7 @@ pub(crate) fn build_command(spec: &ProcessSpec) -> Result<tokio::process::Comman
             apply_cgroup_membership(&mut cmd, path.clone())?;
         }
     }
-    #[cfg(windows)]
-    {
-        if spec.creation_flags != 0 {
-            cmd.creation_flags(spec.creation_flags);
-        }
-        if !spec.rlimits.is_empty() {
-            warn!(
-                "rlimits requested but this platform has no pre-exec rlimit support; limits ignored"
-            );
-        }
-        if !spec.process_group {
-            debug!("process_group flag ignored on this platform");
-        }
-    }
-    #[cfg(all(not(unix), not(windows)))]
+    #[cfg(not(unix))]
     {
         if !spec.rlimits.is_empty() {
             warn!(

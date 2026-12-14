@@ -153,9 +153,9 @@ pub fn relax_unsupported_domains(
 
     relax(
         // The resolver matches the process domain against `pid_namespace`
-        // (Job Objects contain a process *set* but do not isolate process
-        // visibility), so the CLI must use the same criterion — otherwise
-        // every Windows run is refused for a domain it cannot provide.
+        // (a process *set* mechanism does not isolate process visibility), so
+        // the CLI must use the same criterion — otherwise runs are refused for
+        // a domain the provider cannot provide.
         iso.pid_namespace.is_available(),
         "process",
         spec,
@@ -307,9 +307,9 @@ mod tests {
     }
 
     /// `--relax-unsupported` must produce a policy the resolver accepts.
-    /// On a Windows-shaped snapshot Job Objects are available but there is
-    /// no PID namespace, so the process domain has to be dropped — exactly
-    /// what the resolver would otherwise refuse.
+    /// On a provider that isolates filesystem/network by mechanism but has no
+    /// PID namespace, the process domain has to be dropped — exactly what the
+    /// resolver would otherwise refuse.
     #[test]
     fn relax_drops_domains_the_resolver_cannot_match() {
         use nsk_core::capability::{
@@ -319,7 +319,7 @@ mod tests {
         let a = CapabilityStatus::Available;
         let u = CapabilityStatus::Unsupported;
         let caps = PlatformCapabilities {
-            platform: Platform::Windows,
+            platform: Platform::Unknown,
             isolation: IsolationCapabilities {
                 filesystem_isolation: a,
                 network_isolation: a,
@@ -333,9 +333,11 @@ mod tests {
                 cgroup_v2: u,
                 controllers: CgroupControllers::unsupported(),
                 rlimits: u,
-                rlimit_address_space: u,
-                rlimit_processes: u,
-                job_objects: a,
+                // Memory and process limits must be enforceable for the spec
+                // to resolve at all; the degraded rlimit rungs are the only
+                // ones left without cgroups on this fixture.
+                rlimit_address_space: a,
+                rlimit_processes: a,
                 memory_watchdog: u,
                 process_watchdog: u,
                 process_tree_kill: a,
@@ -350,7 +352,7 @@ mod tests {
             diagnostics: Vec::new(),
         };
         let mut spec = build_spec(
-            "C:\\Windows\\System32\\cmd.exe".into(),
+            "/bin/echo".into(),
             vec![],
             "minimal",
             None,

@@ -81,12 +81,6 @@ pub fn default_state_dir() -> PathBuf {
     if let Some(dir) = std::env::var_os("NSK_STATE_DIR") {
         return PathBuf::from(dir);
     }
-    #[cfg(windows)]
-    {
-        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-            return PathBuf::from(local).join("nsk").join("run");
-        }
-    }
     if let Some(state) = std::env::var_os("XDG_STATE_HOME") {
         return PathBuf::from(state).join("nsk").join("run");
     }

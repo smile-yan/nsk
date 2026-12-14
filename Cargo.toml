@@ -10,7 +10,6 @@ members = [
     "crates/nsk-workspace",
     "crates/nsk-provider",
     "crates/nsk-provider-linux",
-    "crates/nsk-provider-windows",
     "crates/nsk-scheduler",
     "crates/nsk-cli",
     "examples",
@@ -45,7 +44,6 @@ nsk-resource = { path = "crates/nsk-resource", version = "0.1.0" }
 nsk-workspace = { path = "crates/nsk-workspace", version = "0.1.0" }
 nsk-provider = { path = "crates/nsk-provider", version = "0.1.0" }
 nsk-provider-linux = { path = "crates/nsk-provider-linux", version = "0.1.0" }
-nsk-provider-windows = { path = "crates/nsk-provider-windows", version = "0.1.0" }
 nsk-scheduler = { path = "crates/nsk-scheduler", version = "0.1.0" }
 nsk-cli = { path = "crates/nsk-cli", version = "0.1.0" }
 

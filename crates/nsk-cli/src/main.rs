@@ -19,13 +19,10 @@ mod run;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum ProviderChoice {
-    /// Platform default (Linux on Linux, Job Objects MVP on Windows).
+    /// Platform default (Linux only; refused elsewhere).
     Platform,
     /// Linux provider explicitly (works only on Linux hosts).
     Linux,
-    /// Windows provider (Job Objects MVP: process-set + resource limits,
-    /// no fs/network isolation).
-    Windows,
     /// Test provider WITHOUT isolation — explicit opt-in only.
     Mock,
 }
@@ -185,7 +182,6 @@ fn make_provider(choice: ProviderChoice) -> Result<Arc<dyn SandboxProvider>, Str
         ProviderChoice::Linux => Ok(Arc::new(nsk_provider_linux::LinuxProvider::new(
             nsk_provider_linux::LinuxProviderConfig::default(),
         ))),
-        ProviderChoice::Windows => Ok(Arc::new(nsk_provider_windows::WindowsProvider::new())),
         ProviderChoice::Mock => Ok(nsk_runtime::create_mock_provider()),
     }
 }

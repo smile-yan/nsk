@@ -1,85 +1,21 @@
 # NSK 待办事项清单
 
 > 梳理自 `docs/development-plan.md`(已知差异与后续项)、各 Provider 文档
-> (「后续方向」)与代码现状,截至 2026-12-01(V0.2 三平台 Provider)。
+> (「后续方向」)与代码现状,截至 2026-12-14(V0.2,Linux Provider;macOS 与
+> Windows 支持已移除)。
 > 源头均标注,完成后可对照勾销。
 
-## 一、Windows Provider 能力补齐(高优先级)
+## 一、Windows Provider 能力补齐
 
-来源:[docs/windows-provider.md](docs/windows-provider.md)「后续方向」、
-[docs/development-plan.md](docs/development-plan.md) 已知差异第 5 条。
-
-- [x] **受限令牌 spawn 接线**:2026-11-30 完成。新增
-      `nsk-provider-windows/src/spawn.rs`(CreateProcessAsUserW + 自管
-      三管道 + `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` 句柄继承白名单)与
-      `cmdline.rs`(MSVCRT 引号/环境块构造,跨平台单测);supervisor 新增
-      `PreSpawnedChild`/`spawn_pre_spawned` 入口(monitor 循环泛化为退出
-      未来,kill-on-drop 语义保持)。策略请求 `drop_privileges`(默认开)
-      即走受限令牌路径,令牌/spawn 失败 fail-closed;探针经真实受限
-      spawn(子进程 exit 0)功能验证后 `privilege_dropping` 报
-      `Available`;Windows CI 端到端断言(`whoami /priv` 仅剩
-      SeChangeNotifyPrivilege、关闭 drop_privileges 保留完整令牌、
-      stdin/参数经管道到达受限子进程)。
-- [x] **AppContainer profile 创建 + 实际安全验证(§11.5)**:2026-11-30
-      完成。`appcontainer.rs` 新增 `AppContainerProfile`(Create/
-      Derive/Delete + 名称确定性 SID)、`grant_access`(既有 DACL 追加
-      容器 SID 允许 ACE,绝不整体替换)与 `process_token_is_appcontainer`;
-      `spawn.rs` 重构出统一 `spawn_inner` 并新增
-      `spawn_in_appcontainer`(PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
-      空 capability 列表)。§11.5 真实安全验证双层落地:探针每次探测
-      创建一次性 profile、挂起态 spawn 容器子进程(以授权目录为 CWD、
-      相对文件名写入,避免批处理与引号层),父进程查询子令牌
-      TokenIsAppContainer,先要求授权目录写成功(阳性对照)再要求越界
-      写被拒;`appcontainer_windows` CI 套件另断言 profile 生命周期/
-      SID 稳定性、loopback 连接被拒(curl 退出码 + 监听器零连接双断言)。
-      (当时 fs/network 策略接线尚未完成,能力报告保持 `Unsupported`
-      fail-closed;该项接线见下一条。)
-- [x] **fs/network 隔离落地**:2026-11-30 完成。能力报告:探针改为按域
-      独立验证(`verify_appcontainer_boundary`)——文件系统域要求「容器令
-      牌 + 授权目录写入成功(阳性对照)+ 越权写被拒」,网络域先要求容器内
-      `curl.exe --version` 成功再要求 loopback 连接被拒(curl 退出码 7 直接
-      拒绝 / 28 静默丢包超时 +
-      监听器零连接),两个域分别决定 `filesystem_isolation` /
-      `network_isolation` 是否 `Available`(未通过即 `Unsupported`,
-      fail-closed)。网络域的 curl 由父进程直接以容器身份拉起(不经 cmd:
-      容器内进程再创建子进程会被拒,退出码 1;直连还能拿到 curl 真实
-      退出码与 stderr)。执行路径(`lib.rs`):`applied` 任一隔离域为 Available
-      时,`prepare` 以 `nsk.sb.<sandbox-id>` 创建每沙盒独享 profile 并授权
-      作用域(工作区根 + writable_paths 读写并降 Low 标签、readonly_paths
-      只读、工作目录与可执行文件目录只读),`spawn` 走
-      `spawn_in_appcontainer` 进入容器(随后仍分配 Job Object 再恢复),
-      `cleanup` 幂等删除 profile;profile 创建/授权失败即中止。
-      `isolate_root`(无根重映射)与非 `Disabled` 网络策略(容器零
-      capability)在 `prepare` 拒绝。容器环境块补 `USERPROFILE`/
-      `LOCALAPPDATA`(容器创建需据此派生私有存储,否则 CreateError 203)。
-      测试新增:`appcontainer_windows` 端到端(请求 fs/network 隔离的沙盒
-      真的跑在容器里、工作区可写、作用域外写被拒)+ 单测(profile 名称
-      规则、容器环境块必备键、prepare 建/删 profile、非隔离不建、两条
-      拒绝路径);跨平台单测仍全绿,Windows 目标 `cargo check/clippy
-      --target x86_64-pc-windows-msvc` 通过。
-- [x] **JobObjectNotificationLimitInformation 事件驱动限值判定**:
-      2026-11-30 完成。新增 `nsk-provider-windows/src/limit_events.rs`
-      (消息 → 域映射、`LimitCounters`、镜像常量,跨平台单测);`job.rs` 建
-      Job 时关联 IO 完成端口(`JOBOBJECT_ASSOCIATE_COMPLETION_PORT`)并注册
-      `JobObjectNotificationLimitInformation` job 内存阈值,`nsk-job-limits`
-      线程按消息归类(`ACTIVE_PROCESS_LIMIT` → 进程数、
-      `JOB_MEMORY_LIMIT`/`PROCESS_MEMORY_LIMIT` → 内存、
-      `NOTIFICATION_LIMIT` → 查 `JobObjectLimitViolationInformation`),
-      计数经 `observe_usage` 发布为 `ResourceUsage::oom_events`/
-      `pids_limit_hits`(运行时据此判定 `MemoryLimitExceeded`/
-      `ProcessLimitExceeded`,不再由退出码推断);按 MSDN「只有
-      `JobObjectNotificationLimitInformation` 注册的限值消息保证送达」,
-      内存域以持久化违约状态(`JobObjectLimitViolationInformation`)为主证据、
-      通知消息为即时信号,采集前再非阻塞排空端口,消除「事件 vs 采集」竞争
-      与消息被抑制的缺口;端口/阈值注册失败即中止建 Job(fail-closed),
-      `close` 用停止包唤醒并 join 监视线程(无残留线程/handle)。测试:5 项
-      跨平台单测(分类/记账消息不判定/违约状态饱和/非内存不计)+ Windows
-      单测(观测到的 0、无上限为 None)+ `job_windows` 端到端(增量分配 →
-      `oom_events >= 1` 且 `MemoryLimitExceeded`;`start /WAIT` 越限 →
-      `pids_limit_hits >= 1` 且 `ProcessLimitExceeded`)。进程数域无违约状态
-      可查、仅能依赖尽力而为的消息,投递未达时退回 `NonZeroExit`(已在
-      windows-provider.md「边界」第 7 条声明)。跨平台 318 项测试、Windows
-      目标 `cargo check/clippy --target x86_64-pc-windows-msvc` 通过。
+> ❌ **本节已作废（2026-12-14）**：Windows 支持整体移除——`nsk-provider-windows`
+> crate（Job Objects / 受限令牌 spawn / AppContainer 隔离 / 完成端口限值事件全链路，
+> 含 `job_windows`、`appcontainer_windows` 两套验收测试）、CLI `--provider windows`、
+> CI windows job、`docs/windows-provider.md` 与跨 crate 的 Windows 专用代码路径
+> （`resources.job_objects` 能力项、Job Object 机制阶梯、`ProcessSpec.creation_flags`、
+> `LOCALAPPDATA` 状态目录、`cfg(windows)` 分支）均已删除；`provider_factory` 在
+> Windows 主机显式拒绝（fail-closed，无回退）。下列四项交付记录不再有效，原文见
+> git 历史。当前平台范围为 **Linux**，见 [README.md](README.md) 与
+> [docs/development-plan.md](docs/development-plan.md)。
 
 ## 二、macOS Provider 后续方向
 
@@ -87,7 +23,7 @@
 > 看门狗、进程内 Seatbelt 后备、CLI 选项、CI job 与三份 macOS 评估文档
 > （provider / sandbox 后继方案 / 读路径）均已删除；`provider_factory` 在 macOS
 > 主机显式拒绝（fail-closed，无回退）。下列条目不再执行，原文见 git 历史。
-> 当前平台范围为 **Linux / Windows**，见 [README.md](README.md) 与
+> 当前平台范围为 **Linux**，见 [README.md](README.md) 与
 > [docs/development-plan.md](docs/development-plan.md)。
 
 原计划与当时的结论（仅存档）：sandbox-exec 替代方案评估（结论：不迁移，Seatbelt
@@ -212,15 +148,15 @@
 > 若触发才做」,此前未进入本清单。均**非缺陷**,不改变当前能力口径
 > (fail-closed 不变),故不排期,列此以便将来对照。
 
-来源:[docs/windows-provider.md](docs/windows-provider.md)「后续方向」。
+来源:原 docs/windows-provider.md「后续方向」（该文档已随 Windows 支持移除而删除）。
 
-- [ ] **Windows 写作用域授权回滚**:当前 AppContainer profile 授权给
+- [ ] ~~**Windows 写作用域授权回滚**~~（随 Windows 支持移除作废，2026-12-14）:当前 AppContainer profile 授权给
       workspace/策略作用域的 ACE 与 Low 标签在 `cleanup` 后保留(profile 删除
       不影响目录 ACL),需在 cleanup 中按创建时快照回滚。
-- [ ] **Windows `LoopbackOnly` 支持评估**:需
+- [ ] ~~**Windows `LoopbackOnly` 支持评估**~~（随 Windows 支持移除作废，2026-12-14）:需
       `NetworkIsolationSetAppContainerConfig` 的 loopback 豁免,属**机器级**
       配置(需管理员),与「沙盒内自足」冲突,先评估再决定是否提供。
-- [ ] **Windows 限值事件的运行中介入**:当前限值事件只用于**判定**
+- [ ] ~~**Windows 限值事件的运行中介入**~~（随 Windows 支持移除作废，2026-12-14）:当前限值事件只用于**判定**
       (内存为预防式拒绝、进程数为拒绝创建),不需要运行中击杀;若将来引入
       CPU 时间预算,可用 `JOB_OBJECT_CPU_RATE_CONTROL_NOTIFY` 事件化后按
       同一通道处理。
@@ -289,6 +225,13 @@
   不改变 fail-closed 与能力口径。
 - 代码中无 TODO/FIXME/XXX 注释残留(已全量 grep 确认),所有待办均
   汇聚在文档层。
+- 2026-12-14 **Windows 支持整体移除**:`nsk-provider-windows` crate（Job Objects /
+  受限令牌 spawn / AppContainer / 限值事件 + 两套验收测试）、CLI `--provider
+  windows`、CI windows job、`docs/windows-provider.md` 与跨 crate 的 Windows 专用
+  代码路径（`resources.job_objects` 能力项与 Job Object 机制阶梯、
+  `ProcessSpec.creation_flags`、`LOCALAPPDATA` 状态目录、`cfg(windows)` 分支）一并
+  删除，`provider_factory` 在 Windows 主机显式拒绝；第一节与第六节三项随之作废。
+  平台范围收敛为 **Linux 单平台**。
 - 能力报告原则:以上能力项完成并验证前,Provider 如实上报
   `Unsupported` / `NotConfigured`,策略请求即拒绝(fail-closed,
   §2.4 / §2.6)——**不允许为补齐进度而虚报能力**。

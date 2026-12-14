@@ -120,8 +120,8 @@ impl CgroupManager {
             self.write_file("cgroup.kill", "1")?;
             return Ok(self.current_pids().len());
         }
-        // Fallback: repeated SIGKILL over cgroup.procs (Unix; Windows
-        // hosts only compile-check this crate and have no kill(2)).
+        // Fallback: repeated SIGKILL over cgroup.procs (Unix; the crate only
+        // supports Linux hosts, where kill(2) is available).
         #[cfg(unix)]
         let result = {
             let mut killed = 0;

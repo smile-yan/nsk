@@ -45,8 +45,7 @@ $NSK_STATE_DIR/                     # 未设置时取每用户默认位置
 
 | 平台 | 路径 |
 | --- | --- |
-| 所有平台 | `$NSK_STATE_DIR`（最高优先级，测试与多实例隔离都靠它） |
-| Windows | `%LOCALAPPDATA%\nsk\run` |
+| 任何平台 | `$NSK_STATE_DIR`（最高优先级，测试与多实例隔离都靠它） |
 | 其它 | `$XDG_STATE_HOME/nsk/run` → `$HOME/.local/state/nsk/run` → `<tmp>/nsk-run` |
 
 Unix 上目录以 `0700` 创建（记录描述的是**当前用户**的进程，取消权限也只能属于

@@ -10,9 +10,9 @@ use nsk_provider::traits::SandboxProvider;
 /// Create the default provider for the current platform.
 ///
 /// * Linux → `LinuxProvider` (bubblewrap + namespaces + cgroups v2)
-/// * Windows → `WindowsProvider` (fail-closed stub in phase 1)
-/// * macOS → refused: macOS support was removed, and there is deliberately no
-///   fallback (running without the requested boundary is never acceptable).
+/// * macOS / Windows → refused: neither is supported any more, and there is
+///   deliberately no fallback (running without the requested boundary is never
+///   acceptable).
 pub fn create_default_provider() -> Result<Arc<dyn SandboxProvider>, SandboxError> {
     provider_for_platform(Platform::current())
 }
@@ -27,7 +27,10 @@ pub fn provider_for_platform(platform: Platform) -> Result<Arc<dyn SandboxProvid
             provider: "factory".into(),
             message: "macOS is not supported: the macOS provider was removed".into(),
         }),
-        Platform::Windows => Ok(Arc::new(nsk_provider_windows::WindowsProvider::new())),
+        Platform::Windows => Err(SandboxError::Provider {
+            provider: "factory".into(),
+            message: "Windows is not supported: the Windows provider was removed".into(),
+        }),
         Platform::Unknown => Err(SandboxError::Provider {
             provider: "factory".into(),
             message: "unknown platform: no provider available".into(),
@@ -49,9 +52,9 @@ mod tests {
         let provider = create_default_provider();
         match Platform::current() {
             Platform::Linux => assert_eq!(provider.expect("provider").name(), "linux"),
-            Platform::Windows => assert_eq!(provider.expect("provider").name(), "windows"),
-            // macOS support was removed: the factory must refuse, not degrade.
-            Platform::MacOS | Platform::Unknown => assert!(provider.is_err()),
+            // macOS and Windows support were removed: the factory must refuse,
+            // not degrade.
+            Platform::MacOS | Platform::Windows | Platform::Unknown => assert!(provider.is_err()),
         }
     }
 }

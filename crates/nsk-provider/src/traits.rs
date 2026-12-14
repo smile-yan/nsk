@@ -129,8 +129,8 @@ pub trait ProviderResources: Send + Sync + std::fmt::Debug {
 ///
 /// Single translation point from policy values to supervisor enforcement so
 /// every provider applies identical wall-time, output and termination rules.
-/// `platform_kill` is the provider's instant tree-kill mechanism (Job
-/// Objects on Windows); `None` on providers covered by Unix group signals.
+/// `platform_kill` is the provider's instant tree-kill mechanism; `None` on
+/// providers covered by Unix group signals.
 pub fn supervisor_config(
     policy: &EffectivePolicy,
     tap: Option<tokio::sync::broadcast::Sender<nsk_supervisor::output::SupervisorEvent>>,
