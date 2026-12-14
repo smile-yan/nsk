@@ -458,17 +458,10 @@ fn emit(tap: &Option<broadcast::Sender<SupervisorEvent>>, event: SupervisorEvent
 
 /// Map a wait status to `ExitInfo` (Unix signal semantics).
 pub fn exit_info_from(status: &std::process::ExitStatus) -> ExitInfo {
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::ExitStatusExt;
-        if let Some(sig) = status.signal() {
-            ExitInfo::from_signal(sig, status.core_dumped())
-        } else {
-            ExitInfo::from_exit_code(status.code().unwrap_or(-1))
-        }
-    }
-    #[cfg(not(unix))]
-    {
+    use std::os::unix::process::ExitStatusExt;
+    if let Some(sig) = status.signal() {
+        ExitInfo::from_signal(sig, status.core_dumped())
+    } else {
         ExitInfo::from_exit_code(status.code().unwrap_or(-1))
     }
 }

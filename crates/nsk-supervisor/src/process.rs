@@ -13,8 +13,6 @@ use nsk_core::error::SandboxError;
 use nsk_core::result::ExitInfo;
 use nsk_resource::limits::RlimitSpec;
 use tracing::debug;
-#[cfg(not(unix))]
-use tracing::warn;
 
 use crate::monitor::{ExecOutcome, OutcomeReason};
 use crate::output::OutputShared;
@@ -244,38 +242,23 @@ pub(crate) fn build_command(spec: &ProcessSpec) -> Result<tokio::process::Comman
     cmd.stderr(std::process::Stdio::piped());
     cmd.kill_on_drop(true);
 
-    #[cfg(unix)]
-    {
-        if spec.process_group {
-            cmd.process_group(0);
-        }
-        for rl in &spec.rlimits {
-            apply_rlimit(&mut cmd, *rl)?;
-        }
-        for (path, fd) in &spec.pre_open_files {
-            apply_pre_open(&mut cmd, path.clone(), *fd)?;
-        }
-        if let Some(path) = &spec.cgroup_procs {
-            apply_cgroup_membership(&mut cmd, path.clone())?;
-        }
+    if spec.process_group {
+        cmd.process_group(0);
     }
-    #[cfg(not(unix))]
-    {
-        if !spec.rlimits.is_empty() {
-            warn!(
-                "rlimits requested but this platform has no pre-exec rlimit support; limits ignored"
-            );
-        }
-        if !spec.process_group {
-            debug!("process_group flag ignored on this platform");
-        }
+    for rl in &spec.rlimits {
+        apply_rlimit(&mut cmd, *rl)?;
+    }
+    for (path, fd) in &spec.pre_open_files {
+        apply_pre_open(&mut cmd, path.clone(), *fd)?;
+    }
+    if let Some(path) = &spec.cgroup_procs {
+        apply_cgroup_membership(&mut cmd, path.clone())?;
     }
 
     Ok(cmd)
 }
 
 /// Open a file pre-exec and dup it onto a fixed fd.
-#[cfg(unix)]
 fn apply_pre_open(
     cmd: &mut tokio::process::Command,
     path: PathBuf,
@@ -312,7 +295,6 @@ fn apply_pre_open(
 /// e.g. several concurrent sandboxes). bubblewrap then dies with
 /// "Can't read seccomp data: Bad file descriptor" and the sandbox never
 /// starts. Clear close-on-exec explicitly and never close the target.
-#[cfg(unix)]
 fn install_fd_at(fd: i32, target_fd: i32) -> std::io::Result<()> {
     if fd != target_fd {
         // SAFETY: plain fd manipulation on fds owned by this process.
@@ -345,7 +327,6 @@ fn install_fd_at(fd: i32, target_fd: i32) -> std::io::Result<()> {
 /// `fork` fails with `EMFILE` under any real fd load. The child only writes
 /// its pid through the inherited descriptor — raw syscalls, a stack buffer and
 /// no allocation, because the hook runs between `fork` and `exec`.
-#[cfg(unix)]
 fn apply_cgroup_membership(
     cmd: &mut tokio::process::Command,
     path: PathBuf,
@@ -396,7 +377,6 @@ fn apply_cgroup_membership(
 }
 
 /// Apply one rlimit inside the pre-exec hook.
-#[cfg(unix)]
 fn apply_rlimit(cmd: &mut tokio::process::Command, rl: RlimitSpec) -> Result<(), SandboxError> {
     use nsk_resource::limits::RlimitSpec as R;
     let resource = match rl {

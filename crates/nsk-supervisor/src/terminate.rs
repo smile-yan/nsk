@@ -10,7 +10,6 @@
 
 use std::time::Duration;
 
-#[cfg(unix)]
 use tokio::time::sleep;
 
 /// Why termination started (observable via the event tap).
@@ -38,8 +37,7 @@ impl TerminateKind {
     }
 }
 
-/// Send a signal to a process group (Unix). No-op on other platforms.
-#[cfg(unix)]
+/// Send a signal to a process group (Unix).
 pub fn signal_group(pgid: u32, sig: i32) -> std::io::Result<()> {
     // SAFETY: raw syscall wrapper; signalling a pgid we own.
     let rc = unsafe { libc::killpg(pgid as libc::pid_t, sig) };
@@ -50,65 +48,40 @@ pub fn signal_group(pgid: u32, sig: i32) -> std::io::Result<()> {
     }
 }
 
-#[cfg(not(unix))]
-pub fn signal_group(_pgid: u32, _sig: i32) -> std::io::Result<()> {
-    Ok(())
-}
-
 /// Check whether a process group still exists (ESRCH test).
-#[cfg(unix)]
 pub fn group_exists(pgid: u32) -> bool {
     // SAFETY: signal 0 probes existence without side effects.
     unsafe { libc::killpg(pgid as libc::pid_t, 0) == 0 }
 }
 
-#[cfg(not(unix))]
-pub fn group_exists(_pgid: u32) -> bool {
-    false
-}
-
 /// Escalating group termination: SIGTERM, wait `grace` (polling for group
 /// exit), SIGKILL. Never reaps — the monitor owns `child.wait()`.
 pub async fn escalate_group_termination(pgid: u32, grace: Duration) {
-    #[cfg(unix)]
-    {
-        const SIGTERM: i32 = libc::SIGTERM;
-        const SIGKILL: i32 = libc::SIGKILL;
+    const SIGTERM: i32 = libc::SIGTERM;
+    const SIGKILL: i32 = libc::SIGKILL;
 
-        if signal_group(pgid, SIGTERM).is_err() {
-            // Group may already be gone.
-            if !group_exists(pgid) {
-                return;
-            }
+    if signal_group(pgid, SIGTERM).is_err() {
+        // Group may already be gone.
+        if !group_exists(pgid) {
+            return;
         }
+    }
 
-        let poll = Duration::from_millis(25);
-        let mut waited = Duration::ZERO;
-        while waited < grace {
-            sleep(poll).await;
-            waited += poll;
-            if !group_exists(pgid) {
-                return;
-            }
+    let poll = Duration::from_millis(25);
+    let mut waited = Duration::ZERO;
+    while waited < grace {
+        sleep(poll).await;
+        waited += poll;
+        if !group_exists(pgid) {
+            return;
         }
-        let _ = signal_group(pgid, SIGKILL);
     }
-    #[cfg(not(unix))]
-    {
-        let _ = (pgid, grace);
-    }
+    let _ = signal_group(pgid, SIGKILL);
 }
 
 /// Immediate SIGKILL for the group (used as last-resort cleanup).
 pub fn kill_group_now(pgid: u32) {
-    #[cfg(unix)]
-    {
-        let _ = signal_group(pgid, libc::SIGKILL);
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = pgid;
-    }
+    let _ = signal_group(pgid, libc::SIGKILL);
 }
 
 #[cfg(test)]

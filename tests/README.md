@@ -31,5 +31,6 @@ cargo test -p nsk-provider-linux --test isolation_linux  # Linux 隔离验收
 
 > 平台验收用例由探针结果驱动：无对应机制的主机自动跳过，因此 Linux CI runner
 > 上 `cargo test --workspace` 可全绿。支持的平台只有 Linux；macOS 与 Windows
-> 支持均已移除（无 Provider，工厂显式拒绝），在这些平台上依赖沙箱执行的用例
-> 会 fail-closed 失败，详见 [docs/testing.md](../docs/testing.md)。
+> 支持均已移除（无 Provider，工厂显式拒绝）。相关 crate 已不带非 Unix 桩代码，
+> Windows 主机无法构建；macOS 可构建，但依赖沙箱执行的用例会 fail-closed 失败，
+> 详见 [docs/testing.md](../docs/testing.md)。

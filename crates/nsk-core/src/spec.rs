@@ -317,14 +317,8 @@ mod tests {
     use super::*;
     use crate::id::SandboxId;
 
-    #[cfg(unix)]
     fn echo() -> PathBuf {
         PathBuf::from("/bin/echo")
-    }
-
-    #[cfg(not(unix))]
-    fn echo() -> PathBuf {
-        PathBuf::from("echo")
     }
 
     #[test]

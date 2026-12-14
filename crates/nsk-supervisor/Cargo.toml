@@ -15,10 +15,8 @@ serde = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 tracing = { workspace = true }
-
-# killpg/getpgid/rusage and the rlimit plumbing are Unix-only; Windows uses
-# Job Objects instead, so libc must not be claimed there.
-[target.'cfg(unix)'.dependencies]
+# killpg/getpgid/rusage and the rlimit plumbing go through libc. The crate is
+# Unix-only: Linux is the only supported host, macOS is a development host.
 libc = { workspace = true }
 
 [dev-dependencies]

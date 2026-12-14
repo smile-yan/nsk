@@ -17,6 +17,9 @@ cargo fmt --all --check                                  # 格式
 
 ## 分层
 
+下表「任意」指任意 Unix 主机（Linux 生产宿主 / macOS 开发机）；整仓已不含
+非 Unix 桩代码，Windows 主机无法构建。
+
 | 层 | 位置 | 环境 |
 | --- | --- | --- |
 | Unit（§16.2） | 各 crate `#[cfg(test)]` | 任意 |
@@ -39,9 +42,11 @@ cargo fmt --all --check                                  # 格式
 - **平台验收测试在无对应机制的主机上自动跳过**（probe 结果驱动），因此在
   Linux CI runner 上 `cargo test --workspace` 可全绿。
 - **支持的平台只有 Linux**：macOS 与 Windows 支持均已移除（无 Provider，
-  工厂显式拒绝）。在 macOS / Windows 主机上运行 `cargo test --workspace` 时，
-  依赖沙箱执行的用例会以 `ResourceLimit`/`Spawn` 失败——这是 fail-closed 的
-  预期结果，不是代码回归；请在 Linux 主机或 Docker 中验证。
+  工厂显式拒绝）。`nsk-supervisor` / `nsk-provider-linux` 依赖 `libc` 且不再
+  提供非 Unix 桩代码，因此**这两个 crate 已不能在 Windows 主机上构建**（含
+  `cargo check`）；macOS 可完整构建，但依赖沙箱执行的用例会以
+  `ResourceLimit`/`Spawn` 失败——这是 fail-closed 的预期结果，不是代码回归；
+  请在 Linux 主机或 Docker 中验证。
 - **注册表测试必须隔离状态目录**：所有涉及运行注册表的测试都把
   `RunRegistry` 指向临时目录（CLI 测试用 `NSK_STATE_DIR`）——注册表默认位于
   每用户状态目录，测试绝不能读写真实用户的 `ps` 视图。
